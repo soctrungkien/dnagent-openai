@@ -15,63 +15,106 @@ CONFIG_PATH = APP_DIR / "config.json"
 BIN_DIR = APP_DIR / "bin"
 
 DEFAULT_BASE_URL = "https://dn-agent.vercel.app"
-DEFAULT_MODEL = "dn-agent-pro"
+DEFAULT_MODEL = "dn-agent-pro-medium"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 
-# Model thật của dn-agent (lấy từ bundle của trang).
-KNOWN_MODELS = ("dn-agent-flash", "dn-agent-pro", "dn-agent-max", "dn-agent-coder")
+# ------------------------------------------------------------------ model
+# dn-agent nhận "model" (flash/pro/max/coder) + "reasoning" (low/medium/high/maximum).
+REASONING_LEVELS = ("low", "medium", "high", "maximum")
 
-# Alias quen thuộc -> model dn-agent, để client OpenAI cũ chạy được ngay.
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    label: str
+    upstream: str
+    reasoning: str | None = None
+    description: str = ""
+
+
+def _level_label(level: str) -> str:
+    return level.capitalize() if level != "maximum" else "Maximum"
+
+
+MODEL_CATALOG: list[ModelSpec] = [
+    ModelSpec(
+        "dn-agent-flash",
+        "DN-AGENT Flash",
+        "dn-agent-flash",
+        None,
+        "Nhanh, nhẹ, phù hợp chat ngắn và việc đơn giản.",
+    )
+]
+for _level in REASONING_LEVELS:
+    MODEL_CATALOG.append(
+        ModelSpec(
+            f"dn-agent-pro-{_level}",
+            f"DN-AGENT Pro {_level}",
+            "dn-agent-pro",
+            _level,
+            f"DN-AGENT Pro, mức suy luận {_level}.",
+        )
+    )
+for _level in REASONING_LEVELS:
+    MODEL_CATALOG.append(
+        ModelSpec(
+            f"dn-agent-max-{_level}",
+            f"DN-AGENT Max {_level}",
+            "dn-agent-max",
+            _level,
+            f"DN-AGENT Max, mức suy luận {_level}.",
+        )
+    )
+
+# Vẫn nhận các id cũ / id gốc, nhưng không quảng cáo trong /v1/models.
+_EXTRA_SPECS = [
+    ModelSpec("dn-agent-pro", "DN-AGENT Pro", "dn-agent-pro", None, "DN-AGENT Pro mặc định."),
+    ModelSpec("dn-agent-max", "DN-AGENT Max", "dn-agent-max", None, "DN-AGENT Max mặc định."),
+    ModelSpec("dn-agent-coder", "DN-AGENT Coder", "dn-agent-coder", None, "Tối ưu cho lập trình."),
+]
+
+KNOWN_MODELS = tuple(spec.id for spec in MODEL_CATALOG)
+
 MODEL_ALIASES = {
-    "gpt-4o": "dn-agent-pro",
+    "gpt-4o": "dn-agent-pro-medium",
     "gpt-4o-mini": "dn-agent-flash",
-    "gpt-4.1": "dn-agent-pro",
+    "gpt-4.1": "dn-agent-pro-medium",
     "gpt-4": "dn-agent-pro",
     "gpt-4-turbo": "dn-agent-pro",
     "gpt-3.5-turbo": "dn-agent-flash",
-    "o1": "dn-agent-max",
-    "o3": "dn-agent-max",
+    "o1": "dn-agent-max-high",
+    "o3": "dn-agent-max-maximum",
     "o4-mini": "dn-agent-flash",
-    "claude-3-5-sonnet": "dn-agent-pro",
-    "claude-sonnet-4": "dn-agent-pro",
+    "claude-3-5-sonnet": "dn-agent-pro-medium",
+    "claude-sonnet-4": "dn-agent-pro-medium",
+    # viết tắt
+    "pro": "dn-agent-pro",
+    "max": "dn-agent-max",
+    "flash": "dn-agent-flash",
+    # tên gọi khác của maximum
+    "dn-agent-pro-max": "dn-agent-pro-maximum",
+    "dn-agent-max-max": "dn-agent-max-maximum",
+    "dn-agent-pro-hi": "dn-agent-pro-high",
+    "dn-agent-max-hi": "dn-agent-max-high",
 }
+
+_ALL_SPECS = {spec.id: spec for spec in [*MODEL_CATALOG, *_EXTRA_SPECS]}
 
 FALLBACK_MODEL_INFO = [
     {
-        "id": "dn-agent-flash",
+        "id": spec.id,
         "object": "model",
         "created": 1700000000,
         "owned_by": "dn-agent",
-        "name": "DN-AGENT Flash",
-        "description": "Nhanh, nhẹ, phù hợp chat ngắn và việc đơn giản.",
-    },
-    {
-        "id": "dn-agent-pro",
-        "object": "model",
-        "created": 1700000000,
-        "owned_by": "dn-agent",
-        "name": "DN-AGENT Pro",
-        "description": "Cân bằng tốc độ và chất lượng, dùng mặc định.",
-    },
-    {
-        "id": "dn-agent-max",
-        "object": "model",
-        "created": 1700000000,
-        "owned_by": "dn-agent",
-        "name": "DN-AGENT Max",
-        "description": "Suy luận sâu nhất, chậm hơn nhưng kỹ hơn.",
-    },
-    {
-        "id": "dn-agent-coder",
-        "object": "model",
-        "created": 1700000000,
-        "owned_by": "dn-agent",
-        "name": "DN-AGENT Coder",
-        "description": "Tối ưu cho lập trình.",
-    },
+        "name": spec.label,
+        "description": spec.description,
+        "reasoning": spec.reasoning,
+        "upstream_model": spec.upstream,
+    }
+    for spec in MODEL_CATALOG
 ]
 
 _COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
@@ -260,11 +303,49 @@ def parse_cookies(blob: str) -> dict[str, str]:
     return cookies
 
 
+def normalize_model(name: str) -> str:
+    """'DN-AGENT Pro Low' / 'dn_agent_pro_low' -> 'dn-agent-pro-low'."""
+    value = (name or "").strip().lower().replace("_", "-")
+    value = re.sub(r"\s+", "-", value)
+    value = re.sub(r"-{2,}", "-", value)
+    return value.strip("-")
+
+
 def resolve_model(requested: str | None, default: str) -> str:
-    name = (requested or "").strip()
-    if not name:
+    raw = (requested or "").strip()
+    if not raw:
         return default
-    return MODEL_ALIASES.get(name.lower(), name)
+    name = normalize_model(raw)
+    name = MODEL_ALIASES.get(name, name)
+    if name in _ALL_SPECS:
+        return name
+    # "pro low" đã thành "pro-low" -> thử ghép tiền tố
+    if not name.startswith("dn-agent-"):
+        candidate = f"dn-agent-{name}"
+        if candidate in _ALL_SPECS:
+            return candidate
+    return name
+
+
+def model_spec(model_id: str) -> ModelSpec:
+    name = MODEL_ALIASES.get(normalize_model(model_id), normalize_model(model_id))
+    spec = _ALL_SPECS.get(name)
+    if spec:
+        return spec
+    # thử tách tier + mức suy luận
+    match = re.match(r"^dn-agent-(flash|pro|max|coder)(?:-(low|medium|high|maximum))?$", name)
+    if match:
+        tier, level = match.group(1), match.group(2)
+        if tier == "coder":
+            return _ALL_SPECS["dn-agent-coder"]
+        return ModelSpec(
+            name,
+            f"DN-AGENT {tier.capitalize()}{(' ' + _level_label(level)) if level else ''}",
+            f"dn-agent-{tier}",
+            level,
+            "",
+        )
+    return _ALL_SPECS["dn-agent-pro"]
 
 
 def cookies_from_token(token: str) -> dict[str, str]:

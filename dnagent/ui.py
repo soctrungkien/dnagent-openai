@@ -111,7 +111,10 @@ def render_base_url_panel(settings: Settings, api_key: str) -> Panel:
         table.add_row("Gửi kèm", "Authorization: Bearer <giá trị dn_session>")
     table.add_row("Chat", "POST /v1/chat/completions")
     table.add_row("Models", "GET /v1/models")
-    table.add_row("Model", ", ".join(m["id"] for m in FALLBACK_MODEL_INFO))
+    table.add_row(
+        "Model",
+        f"{len(FALLBACK_MODEL_INFO)} model: flash, pro/max × low/medium/high/maximum",
+    )
     return Panel(table, title="[bold medium_spring_green]DÙNG VỚI CLIENT OPENAI[/]", border_style="grey35", padding=(0, 1))
 
 

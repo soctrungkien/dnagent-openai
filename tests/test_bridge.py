@@ -1,4 +1,11 @@
-from dnagent.config import Settings, cookies_from_token, parse_cookies, resolve_model
+from dnagent.config import (
+    MODEL_CATALOG,
+    Settings,
+    cookies_from_token,
+    model_spec,
+    parse_cookies,
+    resolve_model,
+)
 from dnagent.upstream import Credentials, DNAgentClient
 from dnagent.convert import ConversationCache, build_upstream_payload
 from dnagent.tunnel import CF_URL_RE, NGROK_URL_RE
@@ -77,8 +84,51 @@ def test_default_user_agent_is_chrome_158():
 
 
 def test_model_alias():
-    assert resolve_model("gpt-4o", "dn-agent-pro") == "dn-agent-pro"
+    assert resolve_model("gpt-4o", "dn-agent-pro") == "dn-agent-pro-medium"
     assert resolve_model("dn-agent-max", "dn-agent-pro") == "dn-agent-max"
+
+
+def test_catalog_has_requested_variants():
+    ids = [spec.id for spec in MODEL_CATALOG]
+    assert ids[0] == "dn-agent-flash"
+    for tier in ("pro", "max"):
+        for level in ("low", "medium", "high", "maximum"):
+            assert f"dn-agent-{tier}-{level}" in ids
+    assert len(ids) == 9
+
+
+def test_friendly_model_names_normalize():
+    assert resolve_model("DN-AGENT Pro low", "x") == "dn-agent-pro-low"
+    assert resolve_model("DN-AGENT Max Maximum", "x") == "dn-agent-max-maximum"
+    assert resolve_model("dn_agent_pro_high", "x") == "dn-agent-pro-high"
+    assert resolve_model("pro-low", "x") == "dn-agent-pro-low"
+
+
+def test_model_spec_maps_upstream_and_reasoning():
+    spec = model_spec("dn-agent-max-high")
+    assert spec.upstream == "dn-agent-max"
+    assert spec.reasoning == "high"
+    assert model_spec("dn-agent-flash").reasoning is None
+
+
+def test_payload_uses_variant_reasoning():
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    payload, _ = build_upstream_payload(
+        body, model="dn-agent-pro", conversation_id=None, default_reasoning="maximum"
+    )
+    assert payload["model"] == "dn-agent-pro"
+    assert payload["reasoning"] == "maximum"
+
+
+def test_body_reasoning_overrides_variant():
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "low",
+    }
+    payload, _ = build_upstream_payload(
+        body, model="dn-agent-max", conversation_id=None, default_reasoning="maximum"
+    )
+    assert payload["reasoning"] == "low"
 
 
 def test_payload_with_conversation_only_sends_new_text():

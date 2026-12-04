@@ -18,6 +18,7 @@ from .config import (
     FALLBACK_MODEL_INFO,
     Settings,
     cookies_from_token,
+    model_spec,
     resolve_model,
     turnstile_enabled,
 )
@@ -202,39 +203,14 @@ class BridgeApp:
         )
 
     async def list_models(self, request: web.Request) -> web.Response:
-        ok, creds = self._resolve_credentials(request)
+        ok, _creds = self._resolve_credentials(request)
         if not ok:
             return self._auth_error()
 
-        scope = creds.fingerprint if creds else "default"
-        now = time.time()
-        cached = self._models_cache.get(scope)
-        if cached and now - cached[0] < 300:
-            items = cached[1]
-        else:
-            items = list(FALLBACK_MODEL_INFO)
-            try:
-                upstream = await self.client.models(creds)
-                if upstream:
-                    items = upstream
-            except UpstreamError:
-                pass
-            except Exception:  # noqa: BLE001 - danh sách model không được làm sập server
-                pass
-            self._models_cache[scope] = (now, items)
-
-        data = [
-            {
-                "id": item["id"],
-                "object": "model",
-                "created": item.get("created", 1700000000),
-                "owned_by": "dn-agent",
-                "name": item.get("name", item["id"]),
-                "description": item.get("description", ""),
-            }
-            for item in items
-        ]
-        return web.json_response({"object": "list", "data": data})
+        # Danh mục do bridge định nghĩa: mỗi mức suy luận là một model riêng.
+        return web.json_response(
+            {"object": "list", "data": [dict(item) for item in FALLBACK_MODEL_INFO]}
+        )
 
     # ------------------------------------------------------------ chat
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
@@ -258,6 +234,8 @@ class BridgeApp:
             return openai_error(400, "Thiếu 'messages'.", param="messages")
 
         model = resolve_model(body.get("model"), self.settings.default_model)
+        spec = model_spec(model)
+        model = spec.id  # id client đã chọn, dùng để trả lại trong response
         stream = bool(body.get("stream"))
         self.stats.last_model = model
 
@@ -270,7 +248,10 @@ class BridgeApp:
 
         try:
             payload, counted_text = build_upstream_payload(
-                body, model=model, conversation_id=conversation_id
+                body,
+                model=spec.upstream,
+                conversation_id=conversation_id,
+                default_reasoning=spec.reasoning,
             )
         except BadRequest as exc:
             return openai_error(400, exc.message, code=exc.code, param=exc.param)

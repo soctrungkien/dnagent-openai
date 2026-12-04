@@ -21,6 +21,7 @@ from .config import (
     FALLBACK_MODEL_INFO,
     Settings,
     api_key_hint,
+    model_spec,
     parse_cookies,
     resolve_model,
 )
@@ -206,30 +207,23 @@ async def cmd_set_cookie(settings: Settings, value: str | None) -> int:
 async def cmd_models(settings: Settings) -> int:
     con = console()
     print_banner(con, settings)
-    client = DNAgentClient(settings)
-    try:
-        await client.start()
-        with con.status("[grey58]Đang lấy danh sách model…[/]", spinner="dots"):
-            try:
-                models = await client.models()
-            except UpstreamError as exc:
-                print_warn(con, f"Không lấy được từ dn-agent ({exc.message}). Hiện danh sách mặc định.")
-                models = list(FALLBACK_MODEL_INFO)
-    finally:
-        await client.close()
 
     table = Table(title="MODEL", border_style="grey35", header_style=f"bold {ACCENT}")
     table.add_column("ID", style="bold white", no_wrap=True)
-    table.add_column("Tên", style="white")
+    table.add_column("Tên", style="white", no_wrap=True)
+    table.add_column("Suy luận", style="cyan", no_wrap=True)
     table.add_column("Mô tả", style="grey62")
-    for item in models:
+    for item in FALLBACK_MODEL_INFO:
         table.add_row(
-            str(item.get("id", "")),
+            str(item["id"]),
             str(item.get("name", "")),
+            str(item.get("reasoning") or "—"),
             str(item.get("description", "")),
         )
     con.print(table)
-    con.print("[grey58]Dùng các id này ở trường 'model' của OpenAI API.[/]")
+    con.print(
+        "[grey58]Mỗi mức suy luận là một model riêng. Gửi đúng id ở trường 'model'.[/]"
+    )
     return 0
 
 
@@ -242,7 +236,9 @@ async def cmd_chat(settings: Settings, model: str | None, system: str | None) ->
     if not await _validate(settings, con):
         return 1
 
-    chosen = resolve_model(model, settings.default_model)
+    requested = resolve_model(model, settings.default_model)
+    spec = model_spec(requested)
+    chosen = spec.id
     con.print(
         Panel(
             Text.from_markup(
@@ -283,7 +279,10 @@ async def cmd_chat(settings: Settings, model: str | None, system: str | None) ->
             messages.append({"role": "user", "content": text})
             body = {"model": chosen, "messages": messages}
             payload, _counted = build_upstream_payload(
-                body, model=chosen, conversation_id=conversation_id
+                body,
+                model=spec.upstream,
+                conversation_id=conversation_id,
+                default_reasoning=spec.reasoning,
             )
             con.print(f"[bold {ACCENT}]bot[/] ", end="")
             parts: list[str] = []

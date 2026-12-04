@@ -74,6 +74,7 @@ def build_upstream_payload(
     *,
     model: str,
     conversation_id: str | None,
+    default_reasoning: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Trả (payload gửi dn-agent, text dùng để đếm token đầu vào)."""
     messages = body.get("messages")
@@ -114,7 +115,7 @@ def build_upstream_payload(
         "savePreference": True,
     }
 
-    reasoning = _reasoning_level(body)
+    reasoning = _reasoning_level(body) or default_reasoning
     if reasoning:
         payload["reasoning"] = reasoning
 
@@ -151,13 +152,20 @@ def _reasoning_level(body: dict[str, Any]) -> str | None:
     explicit = body.get("reasoning")
     if isinstance(explicit, str) and explicit.strip():
         level = explicit.strip().lower()
-        return level if level in ("low", "medium", "high") else None
+        if level == "max":
+            level = "maximum"
+        return level if level in ("low", "medium", "high", "maximum") else None
 
     effort = body.get("reasoning_effort")
     if isinstance(effort, str) and effort.strip():
-        mapped = {"minimal": "low", "low": "low", "medium": "medium", "high": "high"}.get(
-            effort.strip().lower()
-        )
+        mapped = {
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "max": "maximum",
+            "maximum": "maximum",
+        }.get(effort.strip().lower())
         if mapped:
             return mapped
     return None

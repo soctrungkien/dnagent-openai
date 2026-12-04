@@ -231,10 +231,31 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - Provider: **OpenAI**
 - Base URL: `http://127.0.0.1:8000/v1` (hoặc `https://....trycloudflare.com/v1`)
 - API Key: giá trị cookie `dn_session` (dán thẳng vào ô API key của app)
-- Model: `dn-agent-flash`, `dn-agent-pro`, `dn-agent-max`, `dn-agent-coder`
+- Model: xem bảng dưới.
 
-Alias sẵn có để client cũ chạy được ngay: `gpt-4o` → `dn-agent-pro`,
-`gpt-4o-mini` / `gpt-3.5-turbo` → `dn-agent-flash`, `o1` / `o3` → `dn-agent-max`.
+### Danh sách model
+
+Mỗi mức suy luận là một model riêng (bridge tự gửi kèm `reasoning` cho dn-agent):
+
+| ID | Tên | Upstream | Suy luận |
+|---|---|---|---|
+| `dn-agent-flash` | DN-AGENT Flash | flash | — |
+| `dn-agent-pro-low` | DN-AGENT Pro low | pro | low |
+| `dn-agent-pro-medium` | DN-AGENT Pro medium | pro | medium |
+| `dn-agent-pro-high` | DN-AGENT Pro high | pro | high |
+| `dn-agent-pro-maximum` | DN-AGENT Pro maximum | pro | maximum |
+| `dn-agent-max-low` | DN-AGENT Max low | max | low |
+| `dn-agent-max-medium` | DN-AGENT Max medium | max | medium |
+| `dn-agent-max-high` | DN-AGENT Max high | max | high |
+| `dn-agent-max-maximum` | DN-AGENT Max maximum | max | maximum |
+
+Tên viết hoa/khoảng trắng cũng nhận: `DN-AGENT Pro low`, `DN-AGENT Max Maximum`,
+`dn_agent_pro_high` đều được chuẩn hoá. Body có `reasoning` hoặc `reasoning_effort`
+thì giá trị đó được ưu tiên hơn mức gắn với tên model.
+
+Alias cũ vẫn chạy: `gpt-4o` → `dn-agent-pro-medium`, `gpt-4o-mini` / `gpt-3.5-turbo`
+→ `dn-agent-flash`, `o1` → `dn-agent-max-high`, `o3` → `dn-agent-max-maximum`.
+`dn-agent-pro`, `dn-agent-max`, `dn-agent-coder` vẫn được chấp nhận (không hiện trong `/v1/models`).
 
 ---
 
@@ -257,7 +278,7 @@ Có thể đặt trong `.env` cạnh project (xem `.env.example`).
 | `DN_TURNSTILE_SOLVER` | `http://127.0.0.1:5000` | URL Turnstile-Solver |
 | `DN_TURNSTILE_SITEKEY` | trống | Để trống thì tự lấy từ phiên |
 | `DN_TURNSTILE_URL` | base URL | Trang chứa Turnstile |
-| `DN_DEFAULT_MODEL` | `dn-agent-pro` | Model khi client không gửi |
+| `DN_DEFAULT_MODEL` | `dn-agent-pro-medium` | Model khi client không gửi |
 | `DN_TUNNEL` | `none` | `none` / `cloudflare` / `ngrok` |
 | `NGROK_AUTHTOKEN` | — | Authtoken ngrok |
 | `DN_STATELESS` | `0` | `1` = không nối hội thoại, nhồi lịch sử vào prompt |
