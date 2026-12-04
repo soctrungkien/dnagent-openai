@@ -1,0 +1,512 @@
+"""Giao diện dòng lệnh: menu, serve, cookie, chat, models."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import secrets
+import signal
+from typing import Any
+
+from aiohttp import web
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+from rich.text import Text
+
+from . import __version__
+from .config import CONFIG_PATH, FALLBACK_MODEL_INFO, Settings, parse_cookies, resolve_model
+from .convert import build_upstream_payload, extract_conversation_id, extract_text
+from .server import create_app
+from .stats import Stats
+from .tunnel import TunnelError, start_tunnel
+from .ui import (
+    ACCENT,
+    ACCENT2,
+    WARN,
+    Dashboard,
+    console,
+    kv_panel,
+    print_banner,
+    print_err,
+    print_ok,
+    print_startup,
+    print_warn,
+)
+from .upstream import DNAgentClient, UpstreamError, probe
+
+MENU = """
+[bold cyan]1[/]  ▶  Khởi động server OpenAI-compatible
+[bold cyan]2[/]  🔑 Cập nhật cookie dn_session
+[bold cyan]3[/]  🩺 Kiểm tra phiên đăng nhập
+[bold cyan]4[/]  📋 Xem danh sách model
+[bold cyan]5[/]  💬 Chat thử trong terminal
+[bold cyan]6[/]  ⚙  Xem cấu hình / tunnel
+[bold cyan]0[/]  ✕  Thoát
+"""
+
+
+# ---------------------------------------------------------------- tiện ích
+
+
+def _api_key_for(settings: Settings, con: Console) -> None:
+    if settings.api_key:
+        return
+    if settings.tunnel != "none":
+        settings.api_key = "sk-dn-" + secrets.token_hex(16)
+        con.print(
+            Panel(
+                Text.from_markup(
+                    "Server sắp mở ra internet nên đã tự tạo API key cho bạn:\n"
+                    f"[bold {ACCENT2}]{settings.api_key}[/]\n"
+                    "Client phải gửi key này trong header Authorization. Muốn đổi thì dùng --api-key."
+                ),
+                border_style=WARN,
+                title=f"[bold {WARN}]BẢO VỆ[/]",
+                padding=(0, 1),
+            )
+        )
+    elif settings.host not in ("127.0.0.1", "localhost", "::1"):
+        con.print(
+            f"[{WARN}]![/] Server nghe trên {settings.host} mà chưa đặt API key — ai trong mạng cũng gọi được."
+        )
+
+
+def _user_summary(info: dict[str, Any]) -> dict[str, str]:
+    user = info.get("user") if isinstance(info, dict) else None
+    if not isinstance(user, dict):
+        return {"Trạng thái": "không có dữ liệu người dùng"}
+    rows: dict[str, str] = {}
+    for key, label in (
+        ("email", "Email"),
+        ("name", "Tên"),
+        ("displayName", "Tên hiển thị"),
+        ("plan", "Gói"),
+        ("effectivePlan", "Gói hiệu lực"),
+        ("role", "Vai trò"),
+        ("id", "User ID"),
+    ):
+        value = user.get(key)
+        if value not in (None, ""):
+            rows[label] = str(value)
+    if not rows:
+        rows["Người dùng"] = json.dumps(user, ensure_ascii=False)[:300]
+    return rows
+
+
+def _save_cookie(settings: Settings, blob: str) -> tuple[bool, str]:
+    cookies = parse_cookies(blob)
+    if not cookies.get("dn_session"):
+        return False, "Không tìm thấy dn_session trong chuỗi vừa dán."
+    settings.cookie = "; ".join(f"{k}={v}" for k, v in cookies.items())
+    settings.csrf = cookies.get("dn_csrf", settings.csrf)
+    settings.save()
+    return True, "Đã lưu cookie vào " + str(CONFIG_PATH)
+
+
+async def _validate(settings: Settings, con: Console) -> bool:
+    with con.status("[grey58]Đang kiểm tra phiên dn-agent…[/]", spinner="dots"):
+        ok, info = await probe(settings)
+    if ok and isinstance(info, dict):
+        print_ok(con, "Cookie còn sống.")
+        con.print(kv_panel("PHIÊN ĐĂNG NHẬP", _user_summary(info), ACCENT2))
+        return True
+    reason = info if isinstance(info, str) else "dn-agent trả về authenticated=false."
+    print_err(con, f"Cookie không dùng được: {reason}")
+    con.print(
+        Panel(
+            Text.from_markup(
+                "Mở dn-agent trên trình duyệt đã đăng nhập → F12 → Application/Storage → Cookies → "
+                "chép [bold]dn_session[/] (và [bold]dn_csrf[/] nếu có), rồi chạy:\n"
+                f"[bold {ACCENT}]python run.py set-cookie[/]"
+            ),
+            border_style="grey35",
+            title="[grey58]LẤY LẠI COOKIE[/]",
+            padding=(0, 1),
+        )
+    )
+    return False
+
+
+# ---------------------------------------------------------------- lệnh
+
+
+async def cmd_check(settings: Settings) -> int:
+    con = console()
+    print_banner(con, settings)
+    con.print(kv_panel("CẤU HÌNH", {"Upstream": settings.base_url, "Cookie": settings.masked_cookie()}))
+    return 0 if await _validate(settings, con) else 1
+
+
+async def cmd_set_cookie(settings: Settings, value: str | None) -> int:
+    con = console()
+    print_banner(con, settings)
+    con.print(
+        Panel(
+            Text.from_markup(
+                "Dán cookie từ trình duyệt. Nhận cả hai kiểu:\n"
+                f"  • [grey70]dn_session=eyJ…; dn_csrf=abc[/]\n"
+                f"  • [grey70]eyJ…[/] (chỉ giá trị dn_session)"
+            ),
+            border_style="grey35",
+            title="[grey58]COOKIE DN-AGENT[/]",
+            padding=(0, 1),
+        )
+    )
+    blob = value or Prompt.ask("[bold]Cookie[/]", password=True)
+    ok, message = _save_cookie(settings, blob)
+    if not ok:
+        print_err(con, message)
+        return 1
+    print_ok(con, message)
+    return 0 if await _validate(settings, con) else 1
+
+
+async def cmd_models(settings: Settings) -> int:
+    con = console()
+    print_banner(con, settings)
+    client = DNAgentClient(settings)
+    try:
+        await client.start()
+        with con.status("[grey58]Đang lấy danh sách model…[/]", spinner="dots"):
+            try:
+                models = await client.models()
+            except UpstreamError as exc:
+                print_warn(con, f"Không lấy được từ dn-agent ({exc.message}). Hiện danh sách mặc định.")
+                models = list(FALLBACK_MODEL_INFO)
+    finally:
+        await client.close()
+
+    table = Table(title="MODEL", border_style="grey35", header_style=f"bold {ACCENT}")
+    table.add_column("ID", style="bold white", no_wrap=True)
+    table.add_column("Tên", style="white")
+    table.add_column("Mô tả", style="grey62")
+    for item in models:
+        table.add_row(
+            str(item.get("id", "")),
+            str(item.get("name", "")),
+            str(item.get("description", "")),
+        )
+    con.print(table)
+    con.print("[grey58]Dùng các id này ở trường 'model' của OpenAI API.[/]")
+    return 0
+
+
+async def cmd_chat(settings: Settings, model: str | None, system: str | None) -> int:
+    con = console()
+    print_banner(con, settings)
+    if not settings.cookies.get("dn_session"):
+        print_err(con, "Chưa có cookie dn_session. Chạy: python run.py set-cookie")
+        return 2
+    if not await _validate(settings, con):
+        return 1
+
+    chosen = resolve_model(model, settings.default_model)
+    con.print(
+        Panel(
+            Text.from_markup(
+                f"Model: [bold {ACCENT}]{chosen}[/]   ·   "
+                "[grey58]/new để mở hội thoại mới · /exit để thoát[/]"
+            ),
+            border_style="grey35",
+            padding=(0, 1),
+        )
+    )
+
+    client = DNAgentClient(settings)
+    await client.start()
+    messages: list[dict[str, Any]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    conversation_id: str | None = None
+
+    try:
+        while True:
+            try:
+                text = Prompt.ask(f"[bold {ACCENT2}]bạn[/]")
+            except (EOFError, KeyboardInterrupt):
+                break
+            text = text.strip()
+            if not text:
+                continue
+            if text in ("/exit", "/quit", "exit", "quit"):
+                break
+            if text == "/new":
+                messages.clear()
+                if system:
+                    messages.append({"role": "system", "content": system})
+                conversation_id = None
+                print_ok(con, "Đã mở hội thoại mới.")
+                continue
+
+            messages.append({"role": "user", "content": text})
+            body = {"model": chosen, "messages": messages}
+            payload, _counted = build_upstream_payload(
+                body, model=chosen, conversation_id=conversation_id
+            )
+            con.print(f"[bold {ACCENT}]bot[/] ", end="")
+            parts: list[str] = []
+            try:
+                async for event in client.chat_stream(payload):
+                    etype = str(event.get("type") or event.get("event") or "").lower()
+                    if etype == "meta":
+                        conversation_id = extract_conversation_id(event) or conversation_id
+                    elif etype in ("delta", ""):
+                        piece = extract_text(event)
+                        if piece:
+                            parts.append(piece)
+                            con.print(piece, end="", soft_wrap=True)
+                    elif etype == "done":
+                        conversation_id = extract_conversation_id(event) or conversation_id
+                        break
+            except UpstreamError as exc:
+                con.print()
+                print_err(con, exc.message)
+                messages.pop()
+                continue
+
+            con.print()
+            answer = "".join(parts)
+            messages.append({"role": "assistant", "content": answer})
+            if not answer:
+                print_warn(con, "Không nhận được nội dung trả về.")
+            con.print()
+    finally:
+        await client.close()
+    return 0
+
+
+async def run_server(settings: Settings, force: bool = False) -> int:
+    con = console()
+    stats = Stats()
+    _api_key_for(settings, con)
+    print_startup(con, settings, settings.api_key)
+
+    if not settings.cookies.get("dn_session"):
+        print_err(con, "Chưa có cookie dn_session — server cần cookie này để gọi dn-agent.")
+        con.print(f"Chạy [bold {ACCENT}]python run.py set-cookie[/] rồi thử lại.")
+        return 2
+
+    if not force and not await _validate(settings, con):
+        con.print("[grey58]Khởi động server vẫn được, nhưng request sẽ lỗi 401 cho tới khi cookie đúng.[/]")
+        if con.is_terminal and not Confirm.ask("Vẫn khởi động?", default=False):
+            return 1
+
+    app = create_app(settings, stats)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, settings.host, settings.port)
+    try:
+        await site.start()
+    except OSError as exc:
+        print_err(con, f"Không mở được cổng {settings.port}: {exc}")
+        await runner.cleanup()
+        return 3
+
+    local_base = f"http://{settings.host}:{settings.port}/v1"
+    stats.log("ok", f"Server nghe tại {local_base}")
+
+    tunnel = None
+    if settings.tunnel != "none":
+        try:
+            with con.status(f"[grey58]Đang mở tunnel {settings.tunnel}…[/]", spinner="dots"):
+                tunnel = await start_tunnel(
+                    settings.tunnel, settings.port, settings.ngrok_authtoken, con
+                )
+            stats.tunnel_url = tunnel.url
+            stats.tunnel_provider = tunnel.provider
+            stats.log("up", f"Tunnel {tunnel.provider}: {tunnel.url}/v1")
+        except TunnelError as exc:
+            stats.log("error", f"Tunnel lỗi: {str(exc).splitlines()[0]}")
+            print_err(con, str(exc))
+            con.print("[grey58]Server vẫn chạy trong máy. Sửa tunnel rồi khởi động lại nếu cần.[/]")
+
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    dashboard = Dashboard(stats, settings, settings.api_key, con)
+    try:
+        with dashboard:
+            while not stop.is_set():
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.8)
+                except asyncio.TimeoutError:
+                    continue
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        if tunnel:
+            with con.status("[grey58]Đang đóng tunnel…[/]", spinner="dots"):
+                await tunnel.stop()
+        await site.stop()
+        await runner.cleanup()
+        print_ok(con, "Đã dừng server.")
+    return 0
+
+
+# ---------------------------------------------------------------- menu
+
+
+def menu(settings: Settings) -> int:
+    con = console()
+    while True:
+        if con.is_terminal:
+            con.clear()
+        print_banner(con, settings)
+        con.print(
+            Panel(
+                Text.from_markup(MENU),
+                title=f"[bold {ACCENT}]DN-AGENT BRIDGE[/]  [grey58]v{__version__}[/]",
+                border_style="grey35",
+                padding=(0, 2),
+            )
+        )
+        con.print(
+            f"[grey58]Cookie: {settings.masked_cookie()}   ·   Tunnel: {settings.tunnel}   ·   "
+            f"Cổng: {settings.port}[/]"
+        )
+        choice = Prompt.ask(
+            "[bold]Chọn[/]",
+            choices=["0", "1", "2", "3", "4", "5", "6"],
+            default="1",
+            show_choices=False,
+        )
+
+        if choice == "0":
+            return 0
+        if choice == "1":
+            asyncio.run(run_server(settings))
+        elif choice == "2":
+            asyncio.run(cmd_set_cookie(settings, None))
+        elif choice == "3":
+            asyncio.run(cmd_check(settings))
+        elif choice == "4":
+            asyncio.run(cmd_models(settings))
+        elif choice == "5":
+            asyncio.run(cmd_chat(settings, None, None))
+        elif choice == "6":
+            con.print(
+                kv_panel(
+                    "CẤU HÌNH",
+                    {
+                        "File": str(CONFIG_PATH),
+                        "Upstream": settings.base_url,
+                        "Model mặc định": settings.default_model,
+                        "Cookie": settings.masked_cookie(),
+                        "CSRF": "có" if settings.csrf else "không có",
+                        "Host": settings.host,
+                        "Port": settings.port,
+                        "API key": settings.masked_key(),
+                        "Tunnel": settings.tunnel,
+                        "Ngrok token": "có" if settings.ngrok_authtoken else "chưa có",
+                    },
+                )
+            )
+            Prompt.ask("[grey58]Nhấn Enter để quay lại[/]", default="", show_default=False)
+        if choice in ("1", "3", "4", "5"):
+            Prompt.ask("[grey58]Nhấn Enter để quay lại menu[/]", default="", show_default=False)
+
+
+# ---------------------------------------------------------------- argparse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dnagent",
+        description="Biến dn-agent thành API tương thích OpenAI, kèm CLI màu và tunnel.",
+    )
+    parser.add_argument("--version", action="version", version=f"dnagent {__version__}")
+
+    sub = parser.add_subparsers(dest="command")
+
+    serve = sub.add_parser("serve", help="Chạy server OpenAI-compatible")
+    serve.add_argument("-H", "--host", default=None, help="Địa chỉ nghe (mặc định 127.0.0.1)")
+    serve.add_argument("-p", "--port", type=int, default=None, help="Cổng (mặc định 8000)")
+    serve.add_argument("--tunnel", choices=["none", "cloudflare", "ngrok"], default=None, help="Mở cổng ra internet")
+    serve.add_argument("--api-key", default=None, help="API key client phải gửi")
+    serve.add_argument("--model", default=None, help="Model mặc định")
+    serve.add_argument("--cookie", default=None, help="Cookie dn_session (dán trực tiếp)")
+    serve.add_argument("--csrf", default=None, help="Giá trị dn_csrf")
+    serve.add_argument("--ngrok-token", default=None, help="Authtoken ngrok")
+    serve.add_argument("--stateless", action="store_true", help="Không nối hội thoại, nhồi lịch sử vào prompt")
+    serve.add_argument("--force", action="store_true", help="Khởi động dù cookie chưa kiểm tra được")
+
+    cookie = sub.add_parser("set-cookie", aliases=["cookie"], help="Lưu cookie dn_session")
+    cookie.add_argument("--value", default=None, help="Cookie dán trực tiếp (bỏ qua prompt)")
+
+    sub.add_parser("check", help="Kiểm tra cookie còn sống không")
+
+    models = sub.add_parser("models", help="Liệt kê model")
+    models.add_argument("-m", "--model", default=None, help=argparse.SUPPRESS)
+
+    chat = sub.add_parser("chat", help="Chat thử trong terminal")
+    chat.add_argument("-m", "--model", default=None, help="Model dùng để chat")
+    chat.add_argument("-s", "--system", default=None, help="System prompt")
+
+    return parser
+
+
+def _apply_args(settings: Settings, args: argparse.Namespace) -> Settings:
+    for attr in ("host", "port", "api_key", "default_model", "ngrok_authtoken"):
+        value = getattr(args, attr, None)
+        if value not in (None, ""):
+            setattr(settings, attr, value)
+    if getattr(args, "tunnel", None):
+        settings.tunnel = args.tunnel
+    if getattr(args, "cookie", None):
+        cookies = parse_cookies(args.cookie)
+        settings.cookie = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        if cookies.get("dn_csrf"):
+            settings.csrf = cookies["dn_csrf"]
+    if getattr(args, "csrf", None):
+        settings.csrf = args.csrf
+    if getattr(args, "stateless", False):
+        settings.stateless = True
+    return settings
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    settings = _apply_args(Settings.load(), args)
+    settings.base_url = settings.base_url.rstrip("/")
+
+    if args.command in ("serve",):
+        if args.cookie:
+            settings.save()
+        try:
+            return asyncio.run(run_server(settings, force=args.force))
+        except KeyboardInterrupt:
+            return 130
+    if args.command in ("set-cookie", "cookie"):
+        try:
+            return asyncio.run(cmd_set_cookie(settings, args.value))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "check":
+        try:
+            return asyncio.run(cmd_check(settings))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "models":
+        try:
+            return asyncio.run(cmd_models(settings))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "chat":
+        try:
+            return asyncio.run(cmd_chat(settings, args.model, args.system))
+        except KeyboardInterrupt:
+            return 130
+
+    try:
+        return menu(settings)
+    except KeyboardInterrupt:
+        return 130

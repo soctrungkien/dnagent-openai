@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dnagent-openai"
+version = "1.0.0"
+description = "Cầu nối dn-agent -> API tương thích OpenAI, có CLI màu và tunnel Cloudflare/ngrok"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "DN-Agent Bridge" }]
+dependencies = [
+    "aiohttp>=3.9",
+    "rich>=13.7",
+    "python-dotenv>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+dnagent = "dnagent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["dnagent"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
