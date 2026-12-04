@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dnagent-openai"
-version = "1.0.0"
+version = "1.1.0"
 description = "Cầu nối dn-agent -> API tương thích OpenAI, có CLI màu và tunnel Cloudflare/ngrok"
 readme = "README.md"
 requires-python = ">=3.10"

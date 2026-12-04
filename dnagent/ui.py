@@ -96,6 +96,8 @@ def render_base_url_panel(settings: Settings, api_key: str) -> Panel:
     table.add_column(style="bold white")
     table.add_row("Base URL", base)
     table.add_row("API key", api_key or "(không đặt)")
+    if "cookie" in (api_key or ""):
+        table.add_row("Gửi kèm", "Authorization: Bearer <giá trị dn_session>")
     table.add_row("Chat", "POST /v1/chat/completions")
     table.add_row("Models", "GET /v1/models")
     table.add_row("Model", ", ".join(m["id"] for m in FALLBACK_MODEL_INFO))
@@ -105,6 +107,8 @@ def render_base_url_panel(settings: Settings, api_key: str) -> Panel:
 def render_quickstart(settings: Settings, api_key: str) -> Panel:
     base = f"http://{settings.host}:{settings.port}/v1"
     key = api_key or "sk-local"
+    if "cookie" in key:
+        key = "<dn_session>"
     body = Text()
     body.append("curl\n", style="grey58")
     body.append(f"curl {base}/chat/completions \\\n", style="white")

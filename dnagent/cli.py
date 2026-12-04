@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import secrets
 import signal
 from typing import Any
 
@@ -17,7 +16,14 @@ from rich.table import Table
 from rich.text import Text
 
 from . import __version__
-from .config import CONFIG_PATH, FALLBACK_MODEL_INFO, Settings, parse_cookies, resolve_model
+from .config import (
+    CONFIG_PATH,
+    FALLBACK_MODEL_INFO,
+    Settings,
+    api_key_hint,
+    parse_cookies,
+    resolve_model,
+)
 from .convert import build_upstream_payload, extract_conversation_id, extract_text
 from .server import create_app
 from .stats import Stats
@@ -51,27 +57,41 @@ MENU = """
 # ---------------------------------------------------------------- tiện ích
 
 
-def _api_key_for(settings: Settings, con: Console) -> None:
-    if settings.api_key:
+def _describe_auth(settings: Settings, con: Console) -> None:
+    """In rõ client phải gửi gì làm API key."""
+    if settings.key_mode == "none":
+        con.print(
+            f"[{WARN}]![/] key-mode=none: ai vào được cổng cũng gọi được, không kiểm tra khoá."
+        )
         return
-    if settings.tunnel != "none":
-        settings.api_key = "sk-dn-" + secrets.token_hex(16)
+
+    if settings.api_key and settings.key_mode in ("both", "static"):
+        con.print(
+            f"[grey58]API key:[/] [bold]{settings.masked_key()}[/]"
+            + (
+                "  [grey58](cookie dn_session cũng dùng được)[/]"
+                if settings.key_mode == "both"
+                else ""
+            )
+        )
+        return
+
+    if settings.key_mode in ("both", "cookie"):
         con.print(
             Panel(
                 Text.from_markup(
-                    "Server sắp mở ra internet nên đã tự tạo API key cho bạn:\n"
-                    f"[bold {ACCENT2}]{settings.api_key}[/]\n"
-                    "Client phải gửi key này trong header Authorization. Muốn đổi thì dùng --api-key."
+                    "API key chính là [bold]giá trị cookie dn_session[/] của bạn.\n"
+                    "Client gửi: [bold]Authorization: Bearer <dn_session>[/]\n"
+                    "[grey58]Không cần đặt thêm khoá nào; muốn khoá riêng thì dùng --api-key.[/]"
                 ),
-                border_style=WARN,
-                title=f"[bold {WARN}]BẢO VỆ[/]",
+                border_style=ACCENT2,
+                title=f"[bold {ACCENT2}]XÁC THỰC[/]",
                 padding=(0, 1),
             )
         )
-    elif settings.host not in ("127.0.0.1", "localhost", "::1"):
-        con.print(
-            f"[{WARN}]![/] Server nghe trên {settings.host} mà chưa đặt API key — ai trong mạng cũng gọi được."
-        )
+        return
+
+    con.print(f"[{WARN}]![/] Chưa có khoá nào (key-mode={settings.key_mode}) — server sẽ từ chối mọi request.")
 
 
 def _user_summary(info: dict[str, Any]) -> dict[str, str]:
@@ -281,8 +301,8 @@ async def cmd_chat(settings: Settings, model: str | None, system: str | None) ->
 async def run_server(settings: Settings, force: bool = False) -> int:
     con = console()
     stats = Stats()
-    _api_key_for(settings, con)
-    print_startup(con, settings, settings.api_key)
+    _describe_auth(settings, con)
+    print_startup(con, settings, api_key_hint(settings))
 
     if not settings.cookies.get("dn_session"):
         print_err(con, "Chưa có cookie dn_session — server cần cookie này để gọi dn-agent.")
@@ -331,7 +351,7 @@ async def run_server(settings: Settings, force: bool = False) -> int:
         except (NotImplementedError, RuntimeError, ValueError):
             pass
 
-    dashboard = Dashboard(stats, settings, settings.api_key, con)
+    dashboard = Dashboard(stats, settings, api_key_hint(settings), con)
     try:
         with dashboard:
             while not stop.is_set():
@@ -430,7 +450,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("-H", "--host", default=None, help="Địa chỉ nghe (mặc định 127.0.0.1)")
     serve.add_argument("-p", "--port", type=int, default=None, help="Cổng (mặc định 8000)")
     serve.add_argument("--tunnel", choices=["none", "cloudflare", "ngrok"], default=None, help="Mở cổng ra internet")
-    serve.add_argument("--api-key", default=None, help="API key client phải gửi")
+    serve.add_argument("--api-key", default=None, help="API key tĩnh (mặc định: dùng cookie dn_session)")
+    serve.add_argument(
+        "--key-mode",
+        choices=["both", "cookie", "static", "none"],
+        default=None,
+        help="both=cookie+key tĩnh (mặc định), cookie=chỉ cookie, static=chỉ key, none=không kiểm tra",
+    )
     serve.add_argument("--model", default=None, help="Model mặc định")
     serve.add_argument("--cookie", default=None, help="Cookie dn_session (dán trực tiếp)")
     serve.add_argument("--csrf", default=None, help="Giá trị dn_csrf")
@@ -454,7 +480,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _apply_args(settings: Settings, args: argparse.Namespace) -> Settings:
-    for attr in ("host", "port", "api_key", "default_model", "ngrok_authtoken"):
+    for attr in ("host", "port", "api_key", "key_mode", "default_model", "ngrok_authtoken"):
         value = getattr(args, attr, None)
         if value not in (None, ""):
             setattr(settings, attr, value)

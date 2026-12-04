@@ -81,6 +81,9 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
     api_key: str = ""
+    # both: chấp nhận api_key tĩnh VÀ giá trị cookie dn_session
+    # cookie: chỉ chấp nhận cookie dn_session   static: chỉ api_key   none: không kiểm tra
+    key_mode: str = "both"
     default_model: str = DEFAULT_MODEL
     tunnel: str = "none"
     ngrok_authtoken: str = ""
@@ -107,9 +110,13 @@ class Settings:
         return f"{value[:6]}…{value[-4:]} ({len(value)} ký tự)"
 
     def masked_key(self) -> str:
-        if not self.api_key:
-            return "(không đặt — ai vào được cổng cũng gọi được)"
-        return self.api_key[:6] + "…" + self.api_key[-4:]
+        if self.key_mode == "none":
+            return "(không kiểm tra — ai vào được cổng cũng gọi được)"
+        if self.api_key and self.key_mode in ("both", "static"):
+            return self.api_key[:6] + "…" + self.api_key[-4:]
+        if self.key_mode in ("both", "cookie") and self.cookies.get("dn_session"):
+            return "= giá trị cookie dn_session"
+        return "(chưa có khoá)"
 
     def to_saved(self) -> dict[str, Any]:
         data = asdict(self)
@@ -138,6 +145,7 @@ class Settings:
             "host": os.environ.get("DN_HOST"),
             "port": _to_int(os.environ.get("DN_PORT")),
             "api_key": os.environ.get("DN_API_KEY"),
+            "key_mode": os.environ.get("DN_KEY_MODE"),
             "default_model": os.environ.get("DN_DEFAULT_MODEL"),
             "tunnel": os.environ.get("DN_TUNNEL"),
             "ngrok_authtoken": os.environ.get("NGROK_AUTHTOKEN"),
@@ -160,6 +168,8 @@ class Settings:
         else:
             settings.tunnel = "none"
 
+        mode = str(settings.key_mode or "both").strip().lower()
+        settings.key_mode = mode if mode in ("both", "cookie", "static", "none") else "both"
         settings.base_url = settings.base_url.rstrip("/")
         return settings
 
@@ -227,3 +237,39 @@ def resolve_model(requested: str | None, default: str) -> str:
     if not name:
         return default
     return MODEL_ALIASES.get(name.lower(), name)
+
+
+def accepted_keys(settings: "Settings", cookies: dict[str, str] | None = None) -> list[str]:
+    """Danh sách chuỗi được chấp nhận làm API key.
+
+    Mặc định (key_mode=both) nhận cả api_key tĩnh lẫn cookie dn_session,
+    nhờ vậy client có thể dùng thẳng cookie làm khoá mà không cần cấu hình thêm.
+    """
+    mode = settings.key_mode
+    if mode == "none":
+        return []
+
+    keys: list[str] = []
+    if settings.api_key and mode in ("both", "static"):
+        keys.append(settings.api_key.strip())
+
+    if mode in ("both", "cookie"):
+        jar = cookies if cookies is not None else settings.cookies
+        session = (jar.get("dn_session") or "").strip()
+        if session:
+            keys.append(session)
+            keys.append(f"dn_session={session}")
+            if len(jar) > 1:
+                keys.append("; ".join(f"{k}={v}" for k, v in jar.items()))
+    return [k for k in keys if k]
+
+
+def api_key_hint(settings: "Settings") -> str:
+    """Chuỗi ngắn để in ra cho người dùng biết phải gửi gì."""
+    if settings.key_mode == "none":
+        return "(không kiểm tra)"
+    if settings.api_key and settings.key_mode in ("both", "static"):
+        return settings.masked_key()
+    if settings.key_mode in ("both", "cookie"):
+        return "cookie dn_session"
+    return "(chưa có khoá)"

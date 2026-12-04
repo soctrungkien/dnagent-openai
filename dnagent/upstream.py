@@ -94,12 +94,32 @@ class DNAgentClient:
     async def start(self) -> None:
         if self._session and not self._session.closed:
             return
-        timeout = aiohttp.ClientTimeout(total=None, connect=20, sock_read=self.settings.timeout)
+        timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_connect=15, sock_read=self.settings.timeout)
+        connector = aiohttp.TCPConnector(
+            limit=64,
+            limit_per_host=32,
+            ttl_dns_cache=600,  # giữ DNS, tránh phân giải lại mỗi request
+            keepalive_timeout=120,  # giữ nóng kết nối TLS tới dn-agent
+            enable_cleanup_closed=True,
+        )
         self._session = aiohttp.ClientSession(
             timeout=timeout,
             trust_env=True,
+            connector=connector,
             cookie_jar=aiohttp.DummyCookieJar(),  # tự quản cookie để không bị trùng
+            read_bufsize=64 * 1024,
         )
+
+    async def warmup(self) -> None:
+        """Mở sẵn kết nối + TLS tới dn-agent để request đầu không phải bắt tay lại."""
+        url = f"{self.settings.base_url.rstrip('/')}/api/status"
+        try:
+            async with self.session.get(
+                url, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=8)
+            ) as resp:
+                await resp.read()
+        except Exception:  # noqa: BLE001 - warmup hỏng không được chặn server
+            pass
 
     async def close(self) -> None:
         if self._session and not self._session.closed:

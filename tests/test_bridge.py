@@ -1,4 +1,4 @@
-from dnagent.config import parse_cookies, resolve_model
+from dnagent.config import Settings, accepted_keys, parse_cookies, resolve_model
 from dnagent.convert import ConversationCache, build_upstream_payload
 from dnagent.tunnel import CF_URL_RE, NGROK_URL_RE
 
@@ -11,6 +11,29 @@ def test_parse_cookie_header():
     cookies = parse_cookies("dn_session=abc; dn_csrf=xyz; _ga=1")
     assert cookies["dn_session"] == "abc"
     assert cookies["dn_csrf"] == "xyz"
+
+
+def test_cookie_value_is_a_valid_api_key():
+    settings = Settings(cookie="dn_session=abc123; dn_csrf=zzz", key_mode="both")
+    keys = accepted_keys(settings)
+    assert "abc123" in keys
+    assert "dn_session=abc123" in keys
+    assert "dn_session=abc123; dn_csrf=zzz" in keys
+
+
+def test_static_mode_ignores_cookie():
+    settings = Settings(cookie="dn_session=abc123", api_key="sk-fixed", key_mode="static")
+    assert accepted_keys(settings) == ["sk-fixed"]
+
+
+def test_cookie_mode_ignores_static_key():
+    settings = Settings(cookie="dn_session=abc123", api_key="sk-fixed", key_mode="cookie")
+    assert "sk-fixed" not in accepted_keys(settings)
+    assert "abc123" in accepted_keys(settings)
+
+
+def test_none_mode_is_open():
+    assert accepted_keys(Settings(cookie="dn_session=abc123", key_mode="none")) == []
 
 
 def test_model_alias():

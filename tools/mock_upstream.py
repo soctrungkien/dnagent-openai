@@ -12,7 +12,7 @@ import sys
 
 from aiohttp import web
 
-STATE: dict[str, object] = {"chats": [], "counter": 0}
+STATE: dict[str, object] = {"chats": [], "counter": 0, "flaky": 0}
 
 
 def authed(request: web.Request) -> bool:
@@ -53,6 +53,13 @@ async def chat(request: web.Request) -> web.StreamResponse:
             {"error": {"code": "unauthenticated", "message": "Authentication required."}}, status=401
         )
     body = await request.json()
+
+    # Giả lập lỗi tạm thời để test cơ chế thử lại: 2 lần đầu trả 503.
+    if str(body.get("content") or "").startswith("[flaky]"):
+        STATE["flaky"] = int(STATE["flaky"]) + 1  # type: ignore[arg-type]
+        if int(STATE["flaky"]) <= 2:  # type: ignore[arg-type]
+            return web.json_response({"error": {"code": "unavailable", "message": "tạm lỗi"}}, status=503)
+
     STATE["chats"].append(body)  # type: ignore[union-attr]
     STATE["counter"] = int(STATE["counter"]) + 1  # type: ignore[arg-type]
     conv = body.get("conversationId") or f"conv-{STATE['counter']}"

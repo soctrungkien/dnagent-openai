@@ -6,11 +6,15 @@ import asyncio
 import json
 import secrets
 import time
+import uuid
 from typing import Any
+from urllib.parse import unquote
 
+import aiohttp
 from aiohttp import web
 
-from .config import FALLBACK_MODEL_INFO, Settings, resolve_model
+from . import __version__
+from .config import FALLBACK_MODEL_INFO, Settings, accepted_keys, resolve_model
 from .convert import (
     BadRequest,
     ConversationCache,
@@ -84,13 +88,32 @@ class BridgeApp:
         return response
 
     def _authorized(self, request: web.Request) -> bool:
-        if not self.settings.api_key:
+        keys = accepted_keys(self.settings, self.client.cookies)
+        if not keys:
             return True
+
         header = request.headers.get("Authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
         if not token:
             token = request.headers.get("X-API-Key", "").strip()
-        return bool(token) and secrets.compare_digest(token, self.settings.api_key)
+        if not token:
+            return False
+
+        candidates = {token, unquote(token)}
+        for expected in keys:
+            for candidate in candidates:
+                if secrets.compare_digest(candidate, expected):
+                    return True
+        return False
+
+    def _auth_error(self) -> web.Response:
+        hint = (
+            "Dùng chính giá trị cookie dn_session làm API key "
+            "(header: Authorization: Bearer <dn_session>)."
+            if self.settings.key_mode in ("both", "cookie")
+            else "API key không đúng."
+        )
+        return openai_error(401, hint, err_type="authentication_error", code="invalid_api_key")
 
     # ------------------------------------------------------------ routes
     def build(self) -> web.Application:
@@ -114,7 +137,7 @@ class BridgeApp:
         return web.json_response(
             {
                 "name": "dn-agent OpenAI bridge",
-                "version": "1.0.0",
+                "version": __version__,
                 "openai_compatible": True,
                 "base_url": "/v1",
                 "models": [m["id"] for m in FALLBACK_MODEL_INFO],
@@ -135,10 +158,10 @@ class BridgeApp:
 
     async def list_models(self, request: web.Request) -> web.Response:
         if not self._authorized(request):
-            return openai_error(401, "API key không đúng.", err_type="authentication_error", code="invalid_api_key")
+            return self._auth_error()
 
         now = time.time()
-        if self._models_cache and now - self._models_cache[0] < 60:
+        if self._models_cache and now - self._models_cache[0] < 300:
             items = self._models_cache[1]
         else:
             items = list(FALLBACK_MODEL_INFO)
@@ -168,7 +191,7 @@ class BridgeApp:
     # ------------------------------------------------------------ chat
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
         if not self._authorized(request):
-            return openai_error(401, "API key không đúng.", err_type="authentication_error", code="invalid_api_key")
+            return self._auth_error()
 
         try:
             body = await request.json()
@@ -201,23 +224,15 @@ class BridgeApp:
             return openai_error(400, exc.message, code=exc.code, param=exc.param)
 
         started = time.perf_counter()
-        events = self.client.chat_stream(payload)
+        request_id = uuid.uuid4().hex[:12]
 
         # Lấy event đầu trước khi mở stream để lỗi 401/403 trả về đúng mã HTTP.
         try:
-            first_event: dict[str, Any] | None = await events.__anext__()
-        except StopAsyncIteration:
-            return openai_error(502, "dn-agent đóng kết nối mà không trả dữ liệu.", err_type="upstream_error")
+            events, first_event = await self._open_upstream(payload)
         except UpstreamError as exc:
-            await events.aclose()
             self.stats.errors += 1
             self.stats.log("error", f"Upstream {exc.status}: {exc.message[:120]}")
             return openai_error(_map_status(exc.status), exc.message, err_type="upstream_error", code=exc.code)
-        except (asyncio.TimeoutError, Exception) as exc:  # noqa: BLE001
-            await events.aclose()
-            self.stats.errors += 1
-            self.stats.log("error", f"Không gọi được dn-agent: {exc.__class__.__name__}")
-            return openai_error(502, "Không gọi được dn-agent. Kiểm tra mạng rồi thử lại.", err_type="upstream_error")
 
         completion_id = new_completion_id()
         created = int(time.time())
@@ -236,6 +251,7 @@ class BridgeApp:
                 prompt_tokens=prompt_tokens,
                 started=started,
                 include_usage=bool((body.get("stream_options") or {}).get("include_usage")),
+                request_id=request_id,
             )
         return await self._full_response(
             events,
@@ -247,7 +263,40 @@ class BridgeApp:
             history_key=history_key,
             prompt_tokens=prompt_tokens,
             started=started,
+            request_id=request_id,
         )
+
+    async def _open_upstream(self, payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        """Mở stream upstream, thử lại khi lỗi tạm thời trước khi kịp gửi byte nào."""
+        last: Exception | None = None
+        for attempt in range(3):
+            events = self.client.chat_stream(payload)
+            try:
+                first_event = await events.__anext__()
+                return events, first_event
+            except StopAsyncIteration:
+                await events.aclose()
+                last = UpstreamError(502, "dn-agent đóng kết nối mà không trả dữ liệu.")
+            except UpstreamError as exc:
+                await events.aclose()
+                if exc.status in (502, 503, 504) and attempt < 2:
+                    last = exc
+                    await asyncio.sleep(0.35 * (attempt + 1))
+                    continue
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                await events.aclose()
+                last = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.35 * (attempt + 1))
+                    continue
+                raise UpstreamError(
+                    504, "dn-agent không phản hồi kịp. Kiểm tra mạng rồi thử lại.", "upstream_timeout"
+                ) from exc
+
+        if isinstance(last, UpstreamError):
+            raise last
+        raise UpstreamError(502, "Không gọi được dn-agent. Kiểm tra mạng rồi thử lại.", "upstream_error")
 
     async def _stream_response(
         self,
@@ -263,6 +312,7 @@ class BridgeApp:
         prompt_tokens: int,
         started: float,
         include_usage: bool,
+        request_id: str,
     ) -> web.StreamResponse:
         response = web.StreamResponse(
             status=200,
@@ -271,26 +321,29 @@ class BridgeApp:
                 "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
+                "X-Request-Id": request_id,
             },
         )
         await response.prepare(request)
         self.stats.streams += 1
 
-        def pack(delta: dict[str, Any], finish: str | None = None, usage: dict[str, Any] | None = None) -> bytes:
-            chunk: dict[str, Any] = {
-                "id": completion_id,
-                "object": "chat.completion.chunk",
-                "created": created,
-                "model": model,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-            }
-            if usage is not None:
-                chunk["usage"] = usage
-            return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode()
+        # Phần đầu của mọi chunk là cố định -> đóng gói sẵn, mỗi delta chỉ nối thêm JSON nhỏ.
+        head = (
+            f'data: {{"id":"{completion_id}","object":"chat.completion.chunk",'
+            f'"created":{created},"model":{json.dumps(model, ensure_ascii=False)},"choices":[{{"index":0,"delta":'
+        ).encode()
+
+        def pack(delta: dict[str, Any], finish: str | None = None) -> bytes:
+            return (
+                head
+                + json.dumps(delta, ensure_ascii=False).encode()
+                + f',"finish_reason":{json.dumps(finish)}}}]}}\n\n'.encode()
+            )
 
         parts: list[str] = []
         conversation_id: str | None = None
         upstream_usage: tuple[int, int] | None = None
+        first_token_at: float | None = None
 
         try:
             await response.write(pack({"role": "assistant", "content": ""}))
@@ -303,6 +356,8 @@ class BridgeApp:
                 elif etype in ("delta", ""):
                     text = extract_text(event)
                     if text:
+                        if first_token_at is None:
+                            first_token_at = time.perf_counter()
                         parts.append(text)
                         await response.write(pack({"content": text}))
                 elif etype == "done":
@@ -351,9 +406,11 @@ class BridgeApp:
             self.stats.add_usage(prompt_tokens, completion_tokens)
             self._remember(conversation_id, model, messages, full_text, history_key)
             elapsed = time.perf_counter() - started
+            ttft = (first_token_at - started) if first_token_at else elapsed
             self.stats.log(
                 "req",
-                f"chat · {model} · stream · {completion_tokens} tok · {elapsed:.1f}s",
+                f"{request_id} · {model} · stream · {completion_tokens} tok · "
+                f"first {ttft:.2f}s · {elapsed:.1f}s",
             )
         except (ConnectionResetError, asyncio.CancelledError):
             self.stats.log("warn", "Client ngắt kết nối giữa chừng.")
@@ -375,6 +432,7 @@ class BridgeApp:
         history_key: str,
         prompt_tokens: int,
         started: float,
+        request_id: str,
     ) -> web.Response:
         parts: list[str] = []
         conversation_id: str | None = None
@@ -414,7 +472,9 @@ class BridgeApp:
         self.stats.add_usage(prompt_tokens, completion_tokens)
         self._remember(conversation_id, model, messages, full_text, history_key)
         elapsed = time.perf_counter() - started
-        self.stats.log("req", f"chat · {model} · full · {completion_tokens} tok · {elapsed:.1f}s")
+        self.stats.log(
+            "req", f"{request_id} · {model} · full · {completion_tokens} tok · {elapsed:.1f}s"
+        )
 
         return web.json_response(
             {
@@ -434,7 +494,8 @@ class BridgeApp:
                     "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
-            }
+            },
+            headers={"X-Request-Id": request_id},
         )
 
     def _remember(
@@ -455,7 +516,7 @@ class BridgeApp:
     # ------------------------------------------------------------ completions cũ
     async def completions(self, request: web.Request) -> web.StreamResponse:
         if not self._authorized(request):
-            return openai_error(401, "API key không đúng.", err_type="authentication_error")
+            return self._auth_error()
         try:
             body = await request.json()
         except (json.JSONDecodeError, ValueError):
@@ -475,7 +536,9 @@ class BridgeApp:
 
 
 async def start_client(app: web.Application) -> None:
-    await app["bridge"].client.start()
+    client: DNAgentClient = app["bridge"].client
+    await client.start()
+    await client.warmup()
 
 
 async def stop_client(app: web.Application) -> None:

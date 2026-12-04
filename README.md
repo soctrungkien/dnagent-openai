@@ -107,8 +107,21 @@ Dùng địa chỉ đó thay cho `127.0.0.1` ở mọi client.
 
 Binary được tải vào `~/.config/dnagent/bin/` ở lần chạy đầu.
 
-Khi bật tunnel mà chưa đặt API key, công cụ **tự sinh** một key `sk-dn-...` và in ra.
-Client phải gửi key đó, nếu không sẽ nhận `401`. Muốn tự đặt: `--api-key sk-cua-ban`.
+### API key = cookie `dn_session`
+
+Mặc định server **lấy chính giá trị cookie `dn_session` làm API key** — không cần đặt khoá riêng.
+Client gửi:
+
+```
+Authorization: Bearer <giá trị dn_session>
+```
+
+Ba cách viết đều được chấp nhận: `Bearer <value>`, `Bearer dn_session=<value>`,
+hoặc `Bearer dn_session=<value>; dn_csrf=<value>`.
+
+Muốn dùng khoá riêng thay cookie: `--api-key sk-cua-ban` (chế độ `both` nhận cả hai).
+Chỉ nhận một loại: `--key-mode cookie` hoặc `--key-mode static`. Tắt kiểm tra: `--key-mode none`
+(không nên dùng khi mở tunnel).
 
 ---
 
@@ -119,7 +132,10 @@ Client phải gửi key đó, nếu không sẽ nhận `401`. Muốn tự đặt
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-test")
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key="<giá_trị_cookie_dn_session>",
+)
 
 resp = client.chat.completions.create(
     model="dn-agent-pro",
@@ -139,7 +155,7 @@ for chunk in client.chat.completions.create(
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
-  -H "Authorization: Bearer sk-test" \
+  -H "Authorization: Bearer <giá_trị_cookie_dn_session>" \
   -H "Content-Type: application/json" \
   -d '{"model":"dn-agent-pro","messages":[{"role":"user","content":"Xin chào"}]}'
 ```
@@ -148,7 +164,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 - Provider: **OpenAI**
 - Base URL: `http://127.0.0.1:8000/v1` (hoặc `https://....trycloudflare.com/v1`)
-- API Key: key bạn đặt (hoặc key tự sinh hiện trên dashboard)
+- API Key: giá trị cookie `dn_session` (hoặc key tĩnh nếu bạn đặt `--api-key`)
 - Model: `dn-agent-flash`, `dn-agent-pro`, `dn-agent-max`, `dn-agent-coder`
 
 Alias sẵn có để client cũ chạy được ngay: `gpt-4o` → `dn-agent-pro`,
@@ -168,7 +184,8 @@ Có thể đặt trong `.env` cạnh project (xem `.env.example`).
 | `DN_BASE_URL` | `https://dn-agent.vercel.app` | Đổi upstream nếu domain khác |
 | `DN_HOST` | `127.0.0.1` | Địa chỉ nghe |
 | `DN_PORT` | `8000` | Cổng |
-| `DN_API_KEY` | trống | Key client phải gửi; trống = không kiểm tra |
+| `DN_API_KEY` | trống | Key tĩnh tuỳ chọn (mặc định dùng cookie làm key) |
+| `DN_KEY_MODE` | `both` | `both` = cookie + key tĩnh, `cookie` = chỉ cookie, `static` = chỉ key tĩnh, `none` = không kiểm tra |
 | `DN_DEFAULT_MODEL` | `dn-agent-pro` | Model khi client không gửi |
 | `DN_TUNNEL` | `none` | `none` / `cloudflare` / `ngrok` |
 | `NGROK_AUTHTOKEN` | — | Authtoken ngrok |
@@ -217,7 +234,22 @@ Muốn tắt hoàn toàn việc tái sử dụng: `--stateless` hoặc `DN_STATE
 
 ---
 
-## 7. Lỗi thường gặp
+## 7. Tối ưu hiệu năng
+
+- **Giữ nóng kết nối**: pool 64 kết nối, keep-alive 120s, cache DNS 10 phút, và gọi warm-up
+  `/api/status` ngay khi khởi động — request đầu không phải bắt tay TLS lại.
+- **Thử lại thông minh**: 502/503/504 hoặc timeout được thử lại tối đa 3 lần (backoff 0,35s → 0,7s)
+  *trước khi* gửi byte nào cho client, nên client không thấy lỗi vặt.
+- **Đóng gói SSE một lần**: phần đầu của mỗi chunk (`id`, `object`, `created`, `model`) được
+  mã hoá sẵn, mỗi delta chỉ nối thêm một đoạn JSON nhỏ — ít CPU và ít cấp phát hơn.
+- **Cache danh sách model 5 phút** và cache `conversationId` theo lịch sử hội thoại.
+- **Theo dõi TTFT**: mỗi request có `X-Request-Id`, log ghi `first 0.32s · 2.1s` để biết
+  độ trễ token đầu và tổng thời gian.
+- **Đọc đệm 64KB** từ upstream, giảm số lần gọi hệ thống khi stream dài.
+
+---
+
+## 8. Lỗi thường gặp
 
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
@@ -230,7 +262,7 @@ Muốn tắt hoàn toàn việc tái sử dụng: `--stateless` hoặc `DN_STATE
 
 ---
 
-## 8. Cấu trúc
+## 9. Cấu trúc
 
 ```
 dnagent-openai/
@@ -257,9 +289,10 @@ Chạy test:
 
 ---
 
-## 9. Lưu ý
+## 10. Lưu ý
 
 - Công cụ chỉ dùng **phiên đăng nhập của chính bạn**, không vượt qua giới hạn nào của dn-agent.
   Mọi giới hạn/giá gói của tài khoản vẫn do dn-agent áp dụng.
 - Cookie hết hạn thì mọi request trả `401` — cập nhật lại là xong.
-- Khi mở tunnel, **luôn đặt API key**, nếu không ai có link cũng gọi được.
+- Khi mở tunnel, API key mặc định chính là cookie — nghĩa là ai có link **và** cookie mới gọi được.
+  Nếu muốn tách quyền, đặt `--api-key` riêng và `--key-mode static`.
