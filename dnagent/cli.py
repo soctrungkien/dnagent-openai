@@ -59,30 +59,21 @@ MENU = """
 
 def _describe_auth(settings: Settings, con: Console) -> None:
     """In rõ client phải gửi gì làm API key."""
-    if settings.key_mode == "none":
+    mode = settings.key_mode
+
+    if mode == "none":
         con.print(
-            f"[{WARN}]![/] key-mode=none: ai vào được cổng cũng gọi được, không kiểm tra khoá."
+            f"[{WARN}]![/] key-mode=none: không kiểm tra khoá, dùng cookie trong cấu hình."
         )
         return
 
-    if settings.api_key and settings.key_mode in ("both", "static"):
-        con.print(
-            f"[grey58]API key:[/] [bold]{settings.masked_key()}[/]"
-            + (
-                "  [grey58](cookie dn_session cũng dùng được)[/]"
-                if settings.key_mode == "both"
-                else ""
-            )
-        )
-        return
-
-    if settings.key_mode in ("both", "cookie"):
+    if mode == "passthrough":
         con.print(
             Panel(
                 Text.from_markup(
-                    "API key chính là [bold]giá trị cookie dn_session[/] của bạn.\n"
-                    "Client gửi: [bold]Authorization: Bearer <dn_session>[/]\n"
-                    "[grey58]Không cần đặt thêm khoá nào; muốn khoá riêng thì dùng --api-key.[/]"
+                    "API key client gửi lên [bold]chính là cookie dn_session[/].\n"
+                    "Server [bold]không lưu cookie nào[/]; mỗi request tự dùng cookie của người gửi.\n"
+                    "Client: [bold]Authorization: Bearer <dn_session>[/]"
                 ),
                 border_style=ACCENT2,
                 title=f"[bold {ACCENT2}]XÁC THỰC[/]",
@@ -91,7 +82,35 @@ def _describe_auth(settings: Settings, con: Console) -> None:
         )
         return
 
-    con.print(f"[{WARN}]![/] Chưa có khoá nào (key-mode={settings.key_mode}) — server sẽ từ chối mọi request.")
+    if mode == "both":
+        con.print(
+            Panel(
+                Text.from_markup(
+                    "Nhận [bold]Bearer <dn_session>[/] (cookie của client) "
+                    "hoặc API key tĩnh nếu đã cấu hình.\n"
+                    f"API key tĩnh: [bold]{settings.masked_key()}[/]"
+                ),
+                border_style=ACCENT2,
+                title=f"[bold {ACCENT2}]XÁC THỰC[/]",
+                padding=(0, 1),
+            )
+        )
+        return
+
+    # static
+    if settings.api_key:
+        con.print(
+            f"[grey58]API key:[/] [bold]{settings.masked_key()}[/]  "
+            "[grey58](cookie lấy từ cấu hình)[/]"
+        )
+    else:
+        con.print(f"[{WARN}]![/] key-mode=static nhưng chưa có --api-key: mọi request sẽ bị từ chối.")
+
+
+def _needs_stored_cookie(settings: Settings) -> bool:
+    if settings.key_mode in ("passthrough", "both"):
+        return False
+    return True
 
 
 def _user_summary(info: dict[str, Any]) -> dict[str, str]:
@@ -304,15 +323,20 @@ async def run_server(settings: Settings, force: bool = False) -> int:
     _describe_auth(settings, con)
     print_startup(con, settings, api_key_hint(settings))
 
-    if not settings.cookies.get("dn_session"):
-        print_err(con, "Chưa có cookie dn_session — server cần cookie này để gọi dn-agent.")
-        con.print(f"Chạy [bold {ACCENT}]python run.py set-cookie[/] rồi thử lại.")
-        return 2
+    if _needs_stored_cookie(settings):
+        if not settings.cookies.get("dn_session"):
+            print_err(con, "Chế độ này cần cookie dn_session lưu sẵn trong cấu hình.")
+            con.print(f"Chạy [bold {ACCENT}]python run.py set-cookie[/] rồi thử lại.")
+            return 2
 
-    if not force and not await _validate(settings, con):
-        con.print("[grey58]Khởi động server vẫn được, nhưng request sẽ lỗi 401 cho tới khi cookie đúng.[/]")
-        if con.is_terminal and not Confirm.ask("Vẫn khởi động?", default=False):
-            return 1
+        if not force and not await _validate(settings, con):
+            con.print("[grey58]Khởi động server vẫn được, nhưng request sẽ lỗi 401 cho tới khi cookie đúng.[/]")
+            if con.is_terminal and not Confirm.ask("Vẫn khởi động?", default=False):
+                return 1
+    else:
+        con.print(
+            "[grey58]Cookie sẽ lấy từ API key của từng request — không kiểm tra trước khi khởi động.[/]"
+        )
 
     app = create_app(settings, stats)
     runner = web.AppRunner(app, access_log=None)
@@ -419,8 +443,12 @@ def menu(settings: Settings) -> int:
                         "File": str(CONFIG_PATH),
                         "Upstream": settings.base_url,
                         "Model mặc định": settings.default_model,
-                        "Cookie": settings.masked_cookie(),
+                        "Cookie lưu sẵn": settings.masked_cookie(),
                         "CSRF": "có" if settings.csrf else "không có",
+                        "User-Agent": settings.user_agent,
+                        "Turnstile": settings.turnstile_mode,
+                        "Solver": settings.turnstile_solver_url,
+                        "Sitekey": settings.turnstile_sitekey or "(tự lấy từ phiên)",
                         "Host": settings.host,
                         "Port": settings.port,
                         "API key": settings.masked_key(),
@@ -453,10 +481,20 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--api-key", default=None, help="API key tĩnh (mặc định: dùng cookie dn_session)")
     serve.add_argument(
         "--key-mode",
-        choices=["both", "cookie", "static", "none"],
+        choices=["passthrough", "both", "static", "none"],
         default=None,
-        help="both=cookie+key tĩnh (mặc định), cookie=chỉ cookie, static=chỉ key, none=không kiểm tra",
+        help="passthrough=token client gửi là cookie (mặc định), both, static, none",
     )
+    serve.add_argument("--user-agent", default=None, help="User-Agent gửi lên dn-agent")
+    serve.add_argument(
+        "--turnstile",
+        choices=["off", "challenge", "always"],
+        default=None,
+        help="off=tắt, challenge=chỉ giải khi bị chặn, always=giải mỗi request",
+    )
+    serve.add_argument("--turnstile-solver", default=None, help="URL Turnstile-Solver (mặc định http://127.0.0.1:5000)")
+    serve.add_argument("--turnstile-sitekey", default=None, help="Sitekey Turnstile (mặc định tự lấy từ phiên)")
+    serve.add_argument("--turnstile-url", default=None, help="Trang chứa Turnstile (mặc định base URL)")
     serve.add_argument("--model", default=None, help="Model mặc định")
     serve.add_argument("--cookie", default=None, help="Cookie dn_session (dán trực tiếp)")
     serve.add_argument("--csrf", default=None, help="Giá trị dn_csrf")
@@ -480,12 +518,26 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _apply_args(settings: Settings, args: argparse.Namespace) -> Settings:
-    for attr in ("host", "port", "api_key", "key_mode", "default_model", "ngrok_authtoken"):
+    for attr in (
+        "host",
+        "port",
+        "api_key",
+        "key_mode",
+        "default_model",
+        "ngrok_authtoken",
+        "user_agent",
+        "turnstile_mode",
+        "turnstile_solver_url",
+        "turnstile_sitekey",
+        "turnstile_url",
+    ):
         value = getattr(args, attr, None)
         if value not in (None, ""):
             setattr(settings, attr, value)
     if getattr(args, "tunnel", None):
         settings.tunnel = args.tunnel
+    if getattr(args, "turnstile", None):
+        settings.turnstile_mode = args.turnstile
     if getattr(args, "cookie", None):
         cookies = parse_cookies(args.cookie)
         settings.cookie = "; ".join(f"{k}={v}" for k, v in cookies.items())

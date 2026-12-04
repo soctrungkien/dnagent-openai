@@ -191,8 +191,13 @@ class ConversationCache:
         self._items: OrderedDict[str, _Entry] = OrderedDict()
 
     @staticmethod
-    def key(model: str, messages: list[dict[str, Any]]) -> str:
-        raw = json.dumps({"model": model, "messages": messages}, ensure_ascii=False, sort_keys=True)
+    def key(model: str, messages: list[dict[str, Any]], scope: str = "default") -> str:
+        raw = json.dumps(
+            {"scope": scope, "model": model, "messages": messages},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> str | None:

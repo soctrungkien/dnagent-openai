@@ -13,6 +13,7 @@ import sys
 from aiohttp import web
 
 STATE: dict[str, object] = {"chats": [], "counter": 0, "flaky": 0}
+TASKS: dict[str, dict[str, int]] = {}
 
 
 def authed(request: web.Request) -> bool:
@@ -28,6 +29,7 @@ async def session(request: web.Request) -> web.Response:
             "authenticated": True,
             "user": {"id": "u_1", "email": "demo@example.com", "name": "Demo", "plan": "premium"},
             "needsOnboarding": False,
+            "turnstileSiteKey": "0xMOCK-SITEKEY",
         }
     )
 
@@ -54,13 +56,30 @@ async def chat(request: web.Request) -> web.StreamResponse:
         )
     body = await request.json()
 
+    # Giả lập thử thách Cloudflare: chưa có token Turnstile thì trả 403.
+    if str(body.get("content") or "").startswith("[challenge]") and not request.headers.get(
+        "cf-turnstile-response"
+    ):
+        return web.json_response(
+            {"error": {"code": "challenge", "message": "Just a moment..."}},
+            status=403,
+            headers={"cf-mitigated": "challenge"},
+        )
+
     # Giả lập lỗi tạm thời để test cơ chế thử lại: 2 lần đầu trả 503.
     if str(body.get("content") or "").startswith("[flaky]"):
         STATE["flaky"] = int(STATE["flaky"]) + 1  # type: ignore[arg-type]
         if int(STATE["flaky"]) <= 2:  # type: ignore[arg-type]
             return web.json_response({"error": {"code": "unavailable", "message": "tạm lỗi"}}, status=503)
 
-    STATE["chats"].append(body)  # type: ignore[union-attr]
+    STATE["chats"].append(  # type: ignore[union-attr]
+        {
+            "body": body,
+            "ua": request.headers.get("User-Agent", ""),
+            "cookie": request.headers.get("Cookie", ""),
+            "turnstile": request.headers.get("cf-turnstile-response", ""),
+        }
+    )
     STATE["counter"] = int(STATE["counter"]) + 1  # type: ignore[arg-type]
     conv = body.get("conversationId") or f"conv-{STATE['counter']}"
 
@@ -102,6 +121,22 @@ async def debug(request: web.Request) -> web.Response:
     return web.json_response({"chats": STATE["chats"], "count": len(STATE["chats"])})  # type: ignore[arg-type]
 
 
+async def turnstile_start(request: web.Request) -> web.Response:
+    task_id = f"task-{len(TASKS) + 1}"
+    TASKS[task_id] = {"polls": 0}
+    return web.json_response({"task_id": task_id})
+
+
+async def turnstile_result(request: web.Request) -> web.Response:
+    task = TASKS.get(request.query.get("id", ""))
+    if not task:
+        return web.json_response({"error": "unknown task"}, status=404)
+    task["polls"] += 1
+    if task["polls"] < 2:
+        return web.json_response({})
+    return web.json_response({"value": "TS-TOKEN-OK", "elapsed_time": 0.2})
+
+
 def main() -> None:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 9911
     app = web.Application()
@@ -109,6 +144,8 @@ def main() -> None:
     app.router.add_get("/api/models", models)
     app.router.add_post("/api/chat", chat)
     app.router.add_get("/_debug", debug)
+    app.router.add_get("/turnstile", turnstile_start)
+    app.router.add_get("/result", turnstile_result)
     print(f"mock dn-agent on http://127.0.0.1:{port} (cookie dn_session=demo)", flush=True)
     web.run_app(app, host="127.0.0.1", port=port, access_log=None)
 

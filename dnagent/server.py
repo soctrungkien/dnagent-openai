@@ -14,7 +14,13 @@ import aiohttp
 from aiohttp import web
 
 from . import __version__
-from .config import FALLBACK_MODEL_INFO, Settings, accepted_keys, resolve_model
+from .config import (
+    FALLBACK_MODEL_INFO,
+    Settings,
+    cookies_from_token,
+    resolve_model,
+    turnstile_enabled,
+)
 from .convert import (
     BadRequest,
     ConversationCache,
@@ -26,7 +32,8 @@ from .convert import (
     new_completion_id,
 )
 from .stats import Stats
-from .upstream import DNAgentClient, UpstreamError
+from .turnstile import TurnstileError, TurnstileSolver
+from .upstream import Credentials, DNAgentClient, UpstreamError
 
 
 def openai_error(
@@ -64,7 +71,17 @@ class BridgeApp:
         self.stats = stats
         self.cache = ConversationCache()
         self.client = DNAgentClient(settings)
-        self._models_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._models_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self.solver: TurnstileSolver | None = (
+            TurnstileSolver(
+                settings.turnstile_solver_url,
+                settings.turnstile_timeout,
+                settings.user_agent,
+            )
+            if turnstile_enabled(settings)
+            else None
+        )
+        self._sitekey: str = settings.turnstile_sitekey
 
     # ------------------------------------------------------------ middleware
     @web.middleware
@@ -87,32 +104,60 @@ class BridgeApp:
         response.headers.setdefault("Access-Control-Expose-Headers", "X-Request-Id")
         return response
 
-    def _authorized(self, request: web.Request) -> bool:
-        keys = accepted_keys(self.settings, self.client.cookies)
-        if not keys:
-            return True
-
+    def _token(self, request: web.Request) -> str:
         header = request.headers.get("Authorization", "")
         token = header[7:].strip() if header.lower().startswith("bearer ") else ""
         if not token:
             token = request.headers.get("X-API-Key", "").strip()
-        if not token:
-            return False
+        return unquote(token).strip()
 
-        candidates = {token, unquote(token)}
-        for expected in keys:
-            for candidate in candidates:
-                if secrets.compare_digest(candidate, expected):
-                    return True
-        return False
+    def _resolve_credentials(self, request: web.Request) -> tuple[bool, Credentials | None]:
+        """Xác thực và dựng cookie cho request này.
+
+        Chế độ mặc định (passthrough): API key client gửi lên chính là cookie,
+        server không lưu cookie nào.
+        """
+        mode = self.settings.key_mode
+        token = self._token(request)
+
+        if mode == "none":
+            return True, None
+
+        if mode in ("passthrough", "both"):
+            if token and self.settings.api_key and mode == "both":
+                if secrets.compare_digest(token, self.settings.api_key):
+                    return True, None  # dùng cookie trong cấu hình
+            if token:
+                cookies = cookies_from_token(token)
+                if cookies.get("dn_session"):
+                    return True, Credentials(
+                        cookies=cookies,
+                        csrf=cookies.get("dn_csrf", ""),
+                        user_agent=request.headers.get("X-DN-User-Agent", "").strip()
+                        or self.settings.user_agent,
+                    )
+            return False, None
+
+        # static
+        if token and self.settings.api_key and secrets.compare_digest(token, self.settings.api_key):
+            return True, None
+        return False, None
 
     def _auth_error(self) -> web.Response:
-        hint = (
-            "Dùng chính giá trị cookie dn_session làm API key "
-            "(header: Authorization: Bearer <dn_session>)."
-            if self.settings.key_mode in ("both", "cookie")
-            else "API key không đúng."
-        )
+        if self.settings.key_mode == "passthrough":
+            hint = (
+                "Gửi API key chính là cookie dn_session: "
+                "Authorization: Bearer <dn_session>. Server không lưu cookie."
+            )
+        elif self.settings.key_mode == "both":
+            hint = (
+                "Gửi Bearer <dn_session> (dùng cookie của bạn) "
+                "hoặc API key tĩnh đã cấu hình."
+            )
+        elif self.settings.key_mode == "static" and not self.settings.api_key:
+            hint = "Chưa cấu hình API key tĩnh (--api-key / DN_API_KEY)."
+        else:
+            hint = "API key không đúng."
         return openai_error(401, hint, err_type="authentication_error", code="invalid_api_key")
 
     # ------------------------------------------------------------ routes
@@ -157,23 +202,26 @@ class BridgeApp:
         )
 
     async def list_models(self, request: web.Request) -> web.Response:
-        if not self._authorized(request):
+        ok, creds = self._resolve_credentials(request)
+        if not ok:
             return self._auth_error()
 
+        scope = creds.fingerprint if creds else "default"
         now = time.time()
-        if self._models_cache and now - self._models_cache[0] < 300:
-            items = self._models_cache[1]
+        cached = self._models_cache.get(scope)
+        if cached and now - cached[0] < 300:
+            items = cached[1]
         else:
             items = list(FALLBACK_MODEL_INFO)
             try:
-                upstream = await self.client.models()
+                upstream = await self.client.models(creds)
                 if upstream:
                     items = upstream
             except UpstreamError:
                 pass
             except Exception:  # noqa: BLE001 - danh sách model không được làm sập server
                 pass
-            self._models_cache = (now, items)
+            self._models_cache[scope] = (now, items)
 
         data = [
             {
@@ -190,7 +238,8 @@ class BridgeApp:
 
     # ------------------------------------------------------------ chat
     async def chat_completions(self, request: web.Request) -> web.StreamResponse:
-        if not self._authorized(request):
+        ok, creds = self._resolve_credentials(request)
+        if not ok:
             return self._auth_error()
 
         try:
@@ -199,9 +248,11 @@ class BridgeApp:
             return openai_error(400, "Body phải là JSON hợp lệ.", code="invalid_json")
         if not isinstance(body, dict):
             return openai_error(400, "'messages' không hợp lệ.", param="messages")
-        return await self.handle_chat(request, body)
+        return await self.handle_chat(request, body, creds)
 
-    async def handle_chat(self, request: web.Request, body: dict[str, Any]) -> web.StreamResponse:
+    async def handle_chat(
+        self, request: web.Request, body: dict[str, Any], creds: Credentials | None = None
+    ) -> web.StreamResponse:
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             return openai_error(400, "Thiếu 'messages'.", param="messages")
@@ -210,8 +261,9 @@ class BridgeApp:
         stream = bool(body.get("stream"))
         self.stats.last_model = model
 
+        scope = creds.fingerprint if creds else "default"
         has_history = len(messages) > 1
-        history_key = ConversationCache.key(model, messages[:-1])
+        history_key = ConversationCache.key(model, messages[:-1], scope)
         conversation_id = None
         if not self.settings.stateless and has_history:
             conversation_id = self.cache.get(history_key)
@@ -228,7 +280,7 @@ class BridgeApp:
 
         # Lấy event đầu trước khi mở stream để lỗi 401/403 trả về đúng mã HTTP.
         try:
-            events, first_event = await self._open_upstream(payload)
+            events, first_event = await self._open_upstream(payload, creds)
         except UpstreamError as exc:
             self.stats.errors += 1
             self.stats.log("error", f"Upstream {exc.status}: {exc.message[:120]}")
@@ -252,6 +304,7 @@ class BridgeApp:
                 started=started,
                 include_usage=bool((body.get("stream_options") or {}).get("include_usage")),
                 request_id=request_id,
+                scope=scope,
             )
         return await self._full_response(
             events,
@@ -264,39 +317,77 @@ class BridgeApp:
             prompt_tokens=prompt_tokens,
             started=started,
             request_id=request_id,
+            scope=scope,
         )
 
-    async def _open_upstream(self, payload: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
-        """Mở stream upstream, thử lại khi lỗi tạm thời trước khi kịp gửi byte nào."""
-        last: Exception | None = None
-        for attempt in range(3):
-            events = self.client.chat_stream(payload)
+    async def _open_upstream(
+        self, payload: dict[str, Any], creds: Credentials | None
+    ) -> tuple[Any, dict[str, Any]]:
+        """Mở stream upstream: thử lại lỗi tạm thời và xử lý thử thách Turnstile."""
+        if creds is None:
+            creds = Credentials(use_base=True)
+
+        if self.settings.turnstile_mode == "always" and self.solver and not creds.turnstile_token:
+            creds.turnstile_token = await self._solve_turnstile(creds)
+
+        attempt = 0
+        solved_challenge = False
+
+        while True:
+            events = self.client.chat_stream(payload, creds)
             try:
                 first_event = await events.__anext__()
                 return events, first_event
             except StopAsyncIteration:
                 await events.aclose()
-                last = UpstreamError(502, "dn-agent đóng kết nối mà không trả dữ liệu.")
+                raise UpstreamError(
+                    502, "dn-agent đóng kết nối mà không trả dữ liệu.", "upstream_error"
+                ) from None
             except UpstreamError as exc:
                 await events.aclose()
+
+                if exc.code == "cloudflare_challenge" and self.solver and not solved_challenge:
+                    solved_challenge = True
+                    try:
+                        creds.turnstile_token = await self._solve_turnstile(creds)
+                        self.stats.log("warn", "Gặp thử thách Cloudflare — đã giải Turnstile, thử lại.")
+                        continue
+                    except TurnstileError as terr:
+                        self.stats.log("error", f"Turnstile: {str(terr)[:140]}")
+                        raise exc
+
                 if exc.status in (502, 503, 504) and attempt < 2:
-                    last = exc
-                    await asyncio.sleep(0.35 * (attempt + 1))
+                    attempt += 1
+                    await asyncio.sleep(0.35 * attempt)
                     continue
                 raise
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 await events.aclose()
-                last = exc
                 if attempt < 2:
-                    await asyncio.sleep(0.35 * (attempt + 1))
+                    attempt += 1
+                    await asyncio.sleep(0.35 * attempt)
                     continue
                 raise UpstreamError(
                     504, "dn-agent không phản hồi kịp. Kiểm tra mạng rồi thử lại.", "upstream_timeout"
                 ) from exc
 
-        if isinstance(last, UpstreamError):
-            raise last
-        raise UpstreamError(502, "Không gọi được dn-agent. Kiểm tra mạng rồi thử lại.", "upstream_error")
+    async def _solve_turnstile(self, creds: Credentials) -> str:
+        if not self.solver:
+            raise TurnstileError("Solver chưa bật.")
+        sitekey = self._sitekey
+        if not sitekey and creds.session:
+            try:
+                info = await self.client.session_info(creds)
+                sitekey = str(info.get("turnstileSiteKey") or "")
+                self._sitekey = sitekey
+            except UpstreamError:
+                sitekey = ""
+        if not sitekey:
+            raise TurnstileError(
+                "Không lấy được sitekey Turnstile. Đặt --turnstile-sitekey hoặc kiểm tra cookie."
+            )
+        page_url = self.settings.turnstile_url or (self.settings.base_url + "/")
+        return await self.solver.solve(page_url, sitekey)
 
     async def _stream_response(
         self,
@@ -313,6 +404,7 @@ class BridgeApp:
         started: float,
         include_usage: bool,
         request_id: str,
+        scope: str,
     ) -> web.StreamResponse:
         response = web.StreamResponse(
             status=200,
@@ -404,7 +496,7 @@ class BridgeApp:
             await response.write_eof()
 
             self.stats.add_usage(prompt_tokens, completion_tokens)
-            self._remember(conversation_id, model, messages, full_text, history_key)
+            self._remember(conversation_id, model, messages, full_text, history_key, scope)
             elapsed = time.perf_counter() - started
             ttft = (first_token_at - started) if first_token_at else elapsed
             self.stats.log(
@@ -433,6 +525,7 @@ class BridgeApp:
         prompt_tokens: int,
         started: float,
         request_id: str,
+        scope: str,
     ) -> web.Response:
         parts: list[str] = []
         conversation_id: str | None = None
@@ -470,7 +563,7 @@ class BridgeApp:
             completion_tokens = upstream_usage[1] or completion_tokens
 
         self.stats.add_usage(prompt_tokens, completion_tokens)
-        self._remember(conversation_id, model, messages, full_text, history_key)
+        self._remember(conversation_id, model, messages, full_text, history_key, scope)
         elapsed = time.perf_counter() - started
         self.stats.log(
             "req", f"{request_id} · {model} · full · {completion_tokens} tok · {elapsed:.1f}s"
@@ -505,17 +598,20 @@ class BridgeApp:
         messages: list[dict[str, Any]],
         full_text: str,
         history_key: str,
+        scope: str,
     ) -> None:
         if not conversation_id or self.settings.stateless:
             return
         if len(messages) > 1:
             self.cache.put(history_key, conversation_id)
         next_messages = list(messages) + [{"role": "assistant", "content": full_text}]
-        self.cache.put(ConversationCache.key(model, next_messages), conversation_id)
+        self.cache.put(ConversationCache.key(model, next_messages, scope), conversation_id)
+        # (khoá đã bao gồm scope phiên nên không lẫn giữa các tài khoản)
 
     # ------------------------------------------------------------ completions cũ
     async def completions(self, request: web.Request) -> web.StreamResponse:
-        if not self._authorized(request):
+        ok, creds = self._resolve_credentials(request)
+        if not ok:
             return self._auth_error()
         try:
             body = await request.json()
@@ -532,7 +628,7 @@ class BridgeApp:
             "messages": [{"role": "user", "content": text}],
             "stream": bool(body.get("stream")),
         }
-        return await self.handle_chat(request, chat_body)
+        return await self.handle_chat(request, chat_body, creds)
 
 
 async def start_client(app: web.Application) -> None:

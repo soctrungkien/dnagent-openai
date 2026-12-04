@@ -77,7 +77,11 @@ def render_settings_panel(settings: Settings) -> Panel:
     table.add_column(style="white")
     table.add_row("Upstream", settings.base_url)
     table.add_row("Model mặc định", settings.default_model)
-    table.add_row("Cookie dn_session", settings.masked_cookie())
+    passthrough = settings.key_mode in ("passthrough", "both")
+    table.add_row(
+        "Cookie dn_session",
+        "(không lưu — lấy từ API key client)" if passthrough else settings.masked_cookie(),
+    )
     has_csrf = bool(settings.csrf or settings.cookies.get("dn_csrf"))
     table.add_row(
         "Cookie dn_csrf",
@@ -85,6 +89,13 @@ def render_settings_panel(settings: Settings) -> Panel:
     )
     table.add_row("Listen", f"http://{settings.host}:{settings.port}")
     table.add_row("API key", settings.masked_key())
+    table.add_row("User-Agent", settings.user_agent)
+    table.add_row(
+        "Turnstile",
+        f"{settings.turnstile_mode} · {settings.turnstile_solver_url}"
+        if settings.turnstile_mode != "off"
+        else "off",
+    )
     table.add_row("Tunnel", settings.tunnel)
     return Panel(table, title="[bold cyan]CẤU HÌNH[/]", border_style="grey35", padding=(0, 1))
 

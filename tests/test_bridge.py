@@ -1,4 +1,5 @@
-from dnagent.config import Settings, accepted_keys, parse_cookies, resolve_model
+from dnagent.config import Settings, cookies_from_token, parse_cookies, resolve_model
+from dnagent.upstream import Credentials, DNAgentClient
 from dnagent.convert import ConversationCache, build_upstream_payload
 from dnagent.tunnel import CF_URL_RE, NGROK_URL_RE
 
@@ -13,27 +14,66 @@ def test_parse_cookie_header():
     assert cookies["dn_csrf"] == "xyz"
 
 
-def test_cookie_value_is_a_valid_api_key():
-    settings = Settings(cookie="dn_session=abc123; dn_csrf=zzz", key_mode="both")
-    keys = accepted_keys(settings)
-    assert "abc123" in keys
-    assert "dn_session=abc123" in keys
-    assert "dn_session=abc123; dn_csrf=zzz" in keys
+def test_token_raw_value_becomes_session_cookie():
+    assert cookies_from_token("eyJhbGciOi") == {"dn_session": "eyJhbGciOi"}
 
 
-def test_static_mode_ignores_cookie():
-    settings = Settings(cookie="dn_session=abc123", api_key="sk-fixed", key_mode="static")
-    assert accepted_keys(settings) == ["sk-fixed"]
+def test_token_cookie_string_keeps_extra_cookies():
+    cookies = cookies_from_token("dn_session=abc; dn_csrf=xyz; cf_clearance=cc")
+    assert cookies["dn_session"] == "abc"
+    assert cookies["dn_csrf"] == "xyz"
+    assert cookies["cf_clearance"] == "cc"
 
 
-def test_cookie_mode_ignores_static_key():
-    settings = Settings(cookie="dn_session=abc123", api_key="sk-fixed", key_mode="cookie")
-    assert "sk-fixed" not in accepted_keys(settings)
-    assert "abc123" in accepted_keys(settings)
+def test_cache_scoped_per_session():
+    msgs = [{"role": "user", "content": "xin chào"}]
+    key_a = ConversationCache.key("m", msgs, "session-a")
+    key_b = ConversationCache.key("m", msgs, "session-b")
+    assert key_a != key_b
+
+    cache = ConversationCache()
+    cache.put(key_a, "conv-a")
+    assert cache.get(key_a) == "conv-a"
+    assert cache.get(key_b) is None
 
 
-def test_none_mode_is_open():
-    assert accepted_keys(Settings(cookie="dn_session=abc123", key_mode="none")) == []
+def test_user_agent_and_per_request_cookie_headers():
+    settings = Settings(user_agent="UA-TEST/1.0")
+    client = DNAgentClient(settings)
+    creds = Credentials(cookies={"dn_session": "abc", "dn_csrf": "zzz"}, turnstile_token="tok")
+
+    headers = client._headers(creds)
+    assert headers["User-Agent"] == "UA-TEST/1.0"
+    assert headers["Cookie"] == "dn_session=abc; dn_csrf=zzz"
+    assert headers["X-CSRF-Token"] == "zzz"
+    assert headers["cf-turnstile-response"] == "tok"
+    assert headers["X-Turnstile-Token"] == "tok"
+
+
+def test_passthrough_does_not_mix_stored_cookie():
+    settings = Settings(cookie="dn_session=stored-value; dn_csrf=stored-csrf")
+    client = DNAgentClient(settings)
+    creds = Credentials(cookies={"dn_session": "client-value"})
+
+    headers = client._headers(creds)
+    assert headers["Cookie"] == "dn_session=client-value"
+    assert "stored-value" not in headers["Cookie"]
+    assert "X-CSRF-Token" not in headers  # không mượn csrf của phiên đã lưu
+
+
+def test_static_mode_uses_stored_cookie():
+    settings = Settings(cookie="dn_session=stored-value", csrf="stored-csrf")
+    client = DNAgentClient(settings)
+    headers = client._headers(None)
+    assert headers["Cookie"] == "dn_session=stored-value"
+    assert headers["X-CSRF-Token"] == "stored-csrf"
+
+
+def test_default_user_agent_is_chrome_158():
+    from dnagent.config import DEFAULT_USER_AGENT
+
+    assert "Chrome/158.0.0.0" in DEFAULT_USER_AGENT
+    assert Settings().user_agent == DEFAULT_USER_AGENT
 
 
 def test_model_alias():

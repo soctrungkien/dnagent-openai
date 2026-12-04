@@ -3,7 +3,8 @@
 Biến [dn-agent](https://dn-agent.vercel.app) thành một **API tương thích OpenAI** chạy trên máy bạn:
 `/v1/models`, `/v1/chat/completions` (stream + không stream), `/v1/completions`.
 
-- Xác thực upstream bằng cookie `dn_session` (+ `dn_csrf` nếu trang có).
+- **API key client gửi lên chính là cookie** `dn_session` — server không lưu cookie nào.
+- Hỗ trợ Turnstile solver khi bị Cloudflare chặn.
 - CLI màu, có menu, dashboard sống, chat thử ngay trong terminal.
 - Mở cổng ra internet bằng **Cloudflare Quick Tunnel** hoặc **ngrok**.
 - Chạy trên **Python 3.15** (code cũng chạy được từ 3.10 trở lên).
@@ -60,7 +61,11 @@ Lưu vào công cụ:
 # dán: dn_session=eyJ...; dn_csrf=...
 ```
 
-Cookie được lưu ở `~/.config/dnagent/config.json` với quyền `0600`.
+Bước này **chỉ cần** khi bạn dùng `--key-mode static` / `none`, hoặc muốn dùng lệnh
+`chat` / `check` trong terminal. Chế độ mặc định (`passthrough`) lấy cookie từ API key
+của từng request nên **không lưu gì cả**.
+
+Cookie (nếu lưu) nằm ở `~/.config/dnagent/config.json` với quyền `0600`.
 **Coi cookie như mật khẩu** — ai có nó là dùng được tài khoản của bạn.
 
 Kiểm tra phiên:
@@ -107,21 +112,82 @@ Dùng địa chỉ đó thay cho `127.0.0.1` ở mọi client.
 
 Binary được tải vào `~/.config/dnagent/bin/` ở lần chạy đầu.
 
-### API key = cookie `dn_session`
+### API key = cookie `dn_session` (không lưu)
 
-Mặc định server **lấy chính giá trị cookie `dn_session` làm API key** — không cần đặt khoá riêng.
-Client gửi:
+Mặc định (`--key-mode passthrough`): **API key client gửi lên chính là cookie**.
+Server không lưu cookie, mỗi request dùng đúng cookie của người gửi.
 
 ```
 Authorization: Bearer <giá trị dn_session>
 ```
 
-Ba cách viết đều được chấp nhận: `Bearer <value>`, `Bearer dn_session=<value>`,
-hoặc `Bearer dn_session=<value>; dn_csrf=<value>`.
+Ba cách viết đều được:
 
-Muốn dùng khoá riêng thay cookie: `--api-key sk-cua-ban` (chế độ `both` nhận cả hai).
-Chỉ nhận một loại: `--key-mode cookie` hoặc `--key-mode static`. Tắt kiểm tra: `--key-mode none`
-(không nên dùng khi mở tunnel).
+```
+Bearer eyJhbGci...
+Bearer dn_session=eyJhbGci...
+Bearer dn_session=eyJhbGci...; dn_csrf=abc...; cf_clearance=...
+```
+
+Chuỗi càng đầy đủ càng tốt: có `dn_csrf` thì gửi kèm (một số endpoint cần),
+có `cf_clearance` thì cũng gửi để qua Cloudflare.
+
+Các chế độ khác:
+
+| `--key-mode` | Client gửi gì | Cookie upstream |
+|---|---|---|
+| `passthrough` (mặc định) | Bearer = cookie | lấy từ chính token |
+| `static` | Bearer = `--api-key` | lấy từ cookie đã lưu (`set-cookie`) |
+| `both` | `--api-key` hoặc Bearer = cookie | key tĩnh → cookie đã lưu; token khác → chính token |
+| `none` | không kiểm tra | cookie đã lưu |
+
+Cache hội thoại và cache model được tách theo từng phiên (băm `dn_session`),
+nên nhiều người dùng chung một server không bị lẫn ngữ cảnh của nhau.
+
+### User-Agent
+
+Mặc định:
+
+```
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36
+```
+
+Đổi bằng `--user-agent "..."` hoặc `DN_USER_AGENT`. Client có thể ghi đè cho từng request
+bằng header `X-DN-User-Agent`.
+
+### Turnstile / Cloudflare challenge
+
+Tích hợp sẵn cầu nối tới [Turnstile-Solver](https://github.com/Theyka/Turnstile-Solver).
+
+1. Cài và chạy solver (máy có trình duyệt):
+
+```bash
+git clone https://github.com/Theyka/Turnstile-Solver
+cd Turnstile-Solver
+pip install -r requirements.txt
+python -m patchright install chromium
+python api_solver.py --headless --useragent "Mozilla/5.0 ... Chrome/158.0.0.0 ..." --port 5000
+```
+
+2. Chạy bridge trỏ tới solver:
+
+```bash
+python run.py serve --turnstile challenge --turnstile-solver http://127.0.0.1:5000
+```
+
+- `challenge` (mặc định): chỉ giải khi dn-agent trả 403/429/503 kèm dấu hiệu Cloudflare,
+  rồi gửi lại kèm token.
+- `always`: giải trước mọi request (chậm hơn, chỉ dùng khi API bắt buộc).
+- `off`: tắt hoàn toàn.
+
+Sitekey lấy tự động từ `/api/auth/session` (`turnstileSiteKey`); muốn cố định thì
+`--turnstile-sitekey 0x...`.
+
+Token được gửi ở cả `cf-turnstile-response` và `X-Turnstile-Token`.
+
+Lưu ý thực tế: solver trả **token**, không trả `cf_clearance`. Nếu Cloudflare chặn ở tầng
+IP/bot-management (trang "Just a moment", không phải widget Turnstile), cách chắc ăn nhất
+vẫn là dùng cookie `cf_clearance` lấy từ trình duyệt — dán nó vào API key cùng với `dn_session`.
 
 ---
 
@@ -164,7 +230,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 - Provider: **OpenAI**
 - Base URL: `http://127.0.0.1:8000/v1` (hoặc `https://....trycloudflare.com/v1`)
-- API Key: giá trị cookie `dn_session` (hoặc key tĩnh nếu bạn đặt `--api-key`)
+- API Key: giá trị cookie `dn_session` (dán thẳng vào ô API key của app)
 - Model: `dn-agent-flash`, `dn-agent-pro`, `dn-agent-max`, `dn-agent-coder`
 
 Alias sẵn có để client cũ chạy được ngay: `gpt-4o` → `dn-agent-pro`,
@@ -185,7 +251,12 @@ Có thể đặt trong `.env` cạnh project (xem `.env.example`).
 | `DN_HOST` | `127.0.0.1` | Địa chỉ nghe |
 | `DN_PORT` | `8000` | Cổng |
 | `DN_API_KEY` | trống | Key tĩnh tuỳ chọn (mặc định dùng cookie làm key) |
-| `DN_KEY_MODE` | `both` | `both` = cookie + key tĩnh, `cookie` = chỉ cookie, `static` = chỉ key tĩnh, `none` = không kiểm tra |
+| `DN_KEY_MODE` | `passthrough` | `passthrough` = token client gửi là cookie, `static` = chỉ key tĩnh, `both` = cả hai, `none` = không kiểm tra |
+| `DN_USER_AGENT` | Chrome 158 (Windows) | User-Agent gửi lên dn-agent |
+| `DN_TURNSTILE_MODE` | `challenge` | `off` / `challenge` / `always` |
+| `DN_TURNSTILE_SOLVER` | `http://127.0.0.1:5000` | URL Turnstile-Solver |
+| `DN_TURNSTILE_SITEKEY` | trống | Để trống thì tự lấy từ phiên |
+| `DN_TURNSTILE_URL` | base URL | Trang chứa Turnstile |
 | `DN_DEFAULT_MODEL` | `dn-agent-pro` | Model khi client không gửi |
 | `DN_TUNNEL` | `none` | `none` / `cloudflare` / `ngrok` |
 | `NGROK_AUTHTOKEN` | — | Authtoken ngrok |
@@ -253,7 +324,9 @@ Muốn tắt hoàn toàn việc tái sử dụng: `--stateless` hoặc `DN_STATE
 
 | Hiện tượng | Nguyên nhân / cách xử lý |
 |---|---|
-| `401 Cookie dn_session không hợp lệ hoặc đã hết hạn` | Cookie sai/hết hạn. Đăng nhập lại trên web, chép cookie mới, chạy `set-cookie`. |
+| `401 Gửi API key chính là cookie dn_session` | Chưa gửi Bearer token. Header phải là `Authorization: Bearer <dn_session>`. |
+| `401 Cookie dn_session không hợp lệ hoặc đã hết hạn` | Cookie sai/hết hạn. Đăng nhập lại trên web, chép cookie mới. |
+| `403 ... Cloudflare/Turnstile` | Bật solver (`--turnstile challenge`) hoặc thêm `cf_clearance` vào cookie. |
 | `403 ... thiếu dn_csrf` | Chép thêm cookie `dn_csrf` (hoặc dán cả chuỗi cookie). |
 | `429` | dn-agent giới hạn tần suất, chờ rồi thử lại. |
 | `Không mở được tunnel` | Máy chặn DNS/ra ngoài, hoặc mạng công ty chặn. Thử mạng khác; ngrok cần authtoken. |
@@ -273,6 +346,7 @@ dnagent-openai/
 │   ├── server.py          # HTTP server OpenAI-compatible
 │   ├── upstream.py        # client gọi dn-agent (cookie, NDJSON)
 │   ├── convert.py         # map request/response + cache hội thoại
+│   ├── turnstile.py       # cầu nối Turnstile-Solver
 │   ├── tunnel.py          # cloudflared / ngrok
 │   ├── ui.py              # banner, dashboard rich
 │   ├── stats.py

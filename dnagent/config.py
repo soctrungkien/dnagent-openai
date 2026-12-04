@@ -16,6 +16,10 @@ BIN_DIR = APP_DIR / "bin"
 
 DEFAULT_BASE_URL = "https://dn-agent.vercel.app"
 DEFAULT_MODEL = "dn-agent-pro"
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+)
 
 # Model thật của dn-agent (lấy từ bundle của trang).
 KNOWN_MODELS = ("dn-agent-flash", "dn-agent-pro", "dn-agent-max", "dn-agent-coder")
@@ -81,10 +85,19 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8000
     api_key: str = ""
-    # both: chấp nhận api_key tĩnh VÀ giá trị cookie dn_session
-    # cookie: chỉ chấp nhận cookie dn_session   static: chỉ api_key   none: không kiểm tra
-    key_mode: str = "both"
+    # passthrough: API key client gửi chính là cookie (không lưu sẵn)
+    # static: chỉ nhận api_key cố định, cookie lấy từ cấu hình
+    # both: api_key cố định -> cookie cấu hình; token khác -> coi là cookie
+    # none: không kiểm tra, dùng cookie cấu hình
+    key_mode: str = "passthrough"
     default_model: str = DEFAULT_MODEL
+    user_agent: str = DEFAULT_USER_AGENT
+    # Turnstile / Cloudflare challenge
+    turnstile_mode: str = "challenge"  # off | challenge | always
+    turnstile_solver_url: str = "http://127.0.0.1:5000"
+    turnstile_sitekey: str = ""
+    turnstile_url: str = ""
+    turnstile_timeout: float = 90.0
     tunnel: str = "none"
     ngrok_authtoken: str = ""
     stateless: bool = False
@@ -112,10 +125,12 @@ class Settings:
     def masked_key(self) -> str:
         if self.key_mode == "none":
             return "(không kiểm tra — ai vào được cổng cũng gọi được)"
-        if self.api_key and self.key_mode in ("both", "static"):
+        if self.key_mode == "passthrough":
+            return "= cookie dn_session client gửi lên"
+        if self.api_key:
             return self.api_key[:6] + "…" + self.api_key[-4:]
-        if self.key_mode in ("both", "cookie") and self.cookies.get("dn_session"):
-            return "= giá trị cookie dn_session"
+        if self.cookies.get("dn_session"):
+            return "= cookie dn_session trong cấu hình"
         return "(chưa có khoá)"
 
     def to_saved(self) -> dict[str, Any]:
@@ -147,6 +162,12 @@ class Settings:
             "api_key": os.environ.get("DN_API_KEY"),
             "key_mode": os.environ.get("DN_KEY_MODE"),
             "default_model": os.environ.get("DN_DEFAULT_MODEL"),
+            "user_agent": os.environ.get("DN_USER_AGENT"),
+            "turnstile_mode": os.environ.get("DN_TURNSTILE_MODE"),
+            "turnstile_solver_url": os.environ.get("DN_TURNSTILE_SOLVER"),
+            "turnstile_sitekey": os.environ.get("DN_TURNSTILE_SITEKEY"),
+            "turnstile_url": os.environ.get("DN_TURNSTILE_URL"),
+            "turnstile_timeout": _to_float(os.environ.get("DN_TURNSTILE_TIMEOUT")),
             "tunnel": os.environ.get("DN_TUNNEL"),
             "ngrok_authtoken": os.environ.get("NGROK_AUTHTOKEN"),
             "timeout": _to_float(os.environ.get("DN_TIMEOUT")),
@@ -168,8 +189,15 @@ class Settings:
         else:
             settings.tunnel = "none"
 
-        mode = str(settings.key_mode or "both").strip().lower()
-        settings.key_mode = mode if mode in ("both", "cookie", "static", "none") else "both"
+        mode = str(settings.key_mode or "passthrough").strip().lower()
+        if mode == "cookie":
+            mode = "passthrough"
+        settings.key_mode = mode if mode in ("passthrough", "static", "both", "none") else "passthrough"
+
+        tmode = str(settings.turnstile_mode or "challenge").strip().lower()
+        settings.turnstile_mode = tmode if tmode in ("off", "challenge", "always") else "challenge"
+
+        settings.user_agent = (settings.user_agent or DEFAULT_USER_AGENT).strip()
         settings.base_url = settings.base_url.rstrip("/")
         return settings
 
@@ -239,37 +267,32 @@ def resolve_model(requested: str | None, default: str) -> str:
     return MODEL_ALIASES.get(name.lower(), name)
 
 
-def accepted_keys(settings: "Settings", cookies: dict[str, str] | None = None) -> list[str]:
-    """Danh sách chuỗi được chấp nhận làm API key.
+def cookies_from_token(token: str) -> dict[str, str]:
+    """Đổi API key client gửi thành cookie để dùng cho upstream.
 
-    Mặc định (key_mode=both) nhận cả api_key tĩnh lẫn cookie dn_session,
-    nhờ vậy client có thể dùng thẳng cookie làm khoá mà không cần cấu hình thêm.
+    Nhận: giá trị dn_session thuần, 'dn_session=...', hoặc cả chuỗi cookie
+    'dn_session=...; dn_csrf=...; cf_clearance=...'.
     """
-    mode = settings.key_mode
-    if mode == "none":
-        return []
-
-    keys: list[str] = []
-    if settings.api_key and mode in ("both", "static"):
-        keys.append(settings.api_key.strip())
-
-    if mode in ("both", "cookie"):
-        jar = cookies if cookies is not None else settings.cookies
-        session = (jar.get("dn_session") or "").strip()
-        if session:
-            keys.append(session)
-            keys.append(f"dn_session={session}")
-            if len(jar) > 1:
-                keys.append("; ".join(f"{k}={v}" for k, v in jar.items()))
-    return [k for k in keys if k]
+    token = (token or "").strip().strip('"').strip("'")
+    if not token:
+        return {}
+    if "=" not in token:
+        return {"dn_session": token}
+    return parse_cookies(token)
 
 
 def api_key_hint(settings: "Settings") -> str:
     """Chuỗi ngắn để in ra cho người dùng biết phải gửi gì."""
     if settings.key_mode == "none":
         return "(không kiểm tra)"
-    if settings.api_key and settings.key_mode in ("both", "static"):
+    if settings.key_mode == "passthrough":
+        return "cookie dn_session client gửi lên"
+    if settings.api_key:
         return settings.masked_key()
-    if settings.key_mode in ("both", "cookie"):
-        return "cookie dn_session"
+    if settings.cookies.get("dn_session"):
+        return "cookie dn_session trong cấu hình"
     return "(chưa có khoá)"
+
+
+def turnstile_enabled(settings: "Settings") -> bool:
+    return str(settings.turnstile_mode or "challenge").lower() in ("challenge", "always")

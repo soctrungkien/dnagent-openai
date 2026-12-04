@@ -1,19 +1,25 @@
-"""Client gọi dn-agent: cookie phiên + /api/chat trả NDJSON."""
+"""Client gọi dn-agent: cookie phiên (lấy từ API key client gửi) + NDJSON."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
 
 from .config import FALLBACK_MODEL_INFO, Settings, parse_cookies
 
-BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "challenge-platform",
+    "cf-challenge",
+    "turnstile",
+    "cf-mitigated",
+    "attention required",
 )
 
 FRIENDLY_ERRORS = {
@@ -24,6 +30,28 @@ FRIENDLY_ERRORS = {
     502: "dn-agent trả lỗi 502 (backend tạm lỗi). Thử lại sau.",
     503: "dn-agent đang bảo trì hoặc quá tải (503).",
 }
+
+
+@dataclass
+class Credentials:
+    """Thông tin xác thực cho một request, tách biệt hoàn toàn giữa các client."""
+
+    cookies: dict[str, str] = field(default_factory=dict)
+    csrf: str = ""
+    user_agent: str = ""
+    turnstile_token: str = ""
+    use_base: bool = False  # True: dùng cookie lưu trong cấu hình (static/none)
+
+    @property
+    def session(self) -> str:
+        return self.cookies.get("dn_session", "")
+
+    @property
+    def fingerprint(self) -> str:
+        """Khoá ngắn để tách cache hội thoại/model giữa các phiên khác nhau."""
+        if not self.session:
+            return "default"
+        return hashlib.sha256(self.session.encode("utf-8")).hexdigest()[:16]
 
 
 class UpstreamError(Exception):
@@ -37,7 +65,7 @@ class UpstreamError(Exception):
         self.raw = raw
 
     @classmethod
-    def from_body(cls, status: int, body: str) -> "UpstreamError":
+    def from_body(cls, status: int, body: str, *, challenge: bool = False) -> "UpstreamError":
         code = "upstream_error"
         message = ""
         payload: Any = None
@@ -58,6 +86,15 @@ class UpstreamError(Exception):
                 message = err
             message = message or str(payload.get("message") or "")
 
+        if challenge:
+            return cls(
+                status,
+                "dn-agent đang chặn bằng Cloudflare/Turnstile. "
+                "Bật solver hoặc dùng cookie/cf_clearance hợp lệ.",
+                "cloudflare_challenge",
+                text[:500],
+            )
+
         if not message:
             if text and not text.lstrip().startswith("<"):
                 message = text[:300]
@@ -76,11 +113,20 @@ class UpstreamError(Exception):
         return cls(status, message, code, payload)
 
 
+def _looks_like_challenge(status: int, headers: Any, body: str) -> bool:
+    if status not in (403, 429, 503):
+        return False
+    if headers.get("cf-mitigated"):
+        return True
+    lowered = (body or "")[:4000].lower()
+    return any(marker in lowered for marker in CHALLENGE_MARKERS)
+
+
 class DNAgentClient:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.cookies: dict[str, str] = parse_cookies(settings.cookie)
-        self.csrf: str = (settings.csrf or self.cookies.get("dn_csrf") or "").strip()
+        self.base_cookies: dict[str, str] = parse_cookies(settings.cookie)
+        self.base_csrf: str = (settings.csrf or self.base_cookies.get("dn_csrf") or "").strip()
         self._session: aiohttp.ClientSession | None = None
 
     # ---------- vòng đời ----------
@@ -94,7 +140,9 @@ class DNAgentClient:
     async def start(self) -> None:
         if self._session and not self._session.closed:
             return
-        timeout = aiohttp.ClientTimeout(total=None, connect=15, sock_connect=15, sock_read=self.settings.timeout)
+        timeout = aiohttp.ClientTimeout(
+            total=None, connect=15, sock_connect=15, sock_read=self.settings.timeout
+        )
         connector = aiohttp.TCPConnector(
             limit=64,
             limit_per_host=32,
@@ -132,10 +180,17 @@ class DNAgentClient:
         return self._session
 
     # ---------- header ----------
-    def _headers(self, *, json_body: bool = False, ndjson: bool = False) -> dict[str, str]:
+    def _headers(
+        self,
+        creds: Credentials | None = None,
+        *,
+        json_body: bool = False,
+        ndjson: bool = False,
+    ) -> dict[str, str]:
         base = self.settings.base_url.rstrip("/")
+        ua = (creds.user_agent if creds and creds.user_agent else "") or self.settings.user_agent
         headers = {
-            "User-Agent": BROWSER_UA,
+            "User-Agent": ua,
             "Accept-Language": "vi,en-US;q=0.9,en;q=0.8",
             "Origin": base,
             "Referer": base + "/",
@@ -143,43 +198,70 @@ class DNAgentClient:
         }
         if json_body:
             headers["Content-Type"] = "application/json"
-        if self.cookies:
-            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
-        if self.csrf:
-            headers["X-CSRF-Token"] = self.csrf
+
+        use_base = creds is None or creds.use_base
+        cookies = dict(self.base_cookies) if use_base else {}
+        if creds and creds.cookies:
+            cookies.update(creds.cookies)
+        if cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+
+        csrf = ""
+        if creds:
+            csrf = creds.csrf or creds.cookies.get("dn_csrf", "")
+        if not csrf and use_base:
+            csrf = self.base_csrf
+        if csrf:
+            headers["X-CSRF-Token"] = csrf
+
+        if creds and creds.turnstile_token:
+            # Gửi ở cả hai tên header để hợp với nhiều cách kiểm tra khác nhau.
+            headers["cf-turnstile-response"] = creds.turnstile_token
+            headers["X-Turnstile-Token"] = creds.turnstile_token
+
         headers.update(self.settings.extra_headers or {})
         return headers
 
-    def _absorb_cookies(self, resp: aiohttp.ClientResponse) -> None:
+    def _absorb_cookies(self, resp: aiohttp.ClientResponse, creds: Credentials | None = None) -> None:
+        if creds is None or creds.use_base:
+            target = self.base_cookies
+        else:
+            target = creds.cookies
         for raw in resp.headers.getall("Set-Cookie", []):
             first = raw.split(";", 1)[0]
             name, sep, value = first.partition("=")
             name = name.strip()
-            if sep and name in ("dn_session", "dn_csrf") and value:
-                self.cookies[name] = value
-                if name == "dn_csrf":
-                    self.csrf = value
+            if sep and name in ("dn_session", "dn_csrf", "cf_clearance") and value:
+                target[name] = value
+                if name == "dn_csrf" and creds is not None:
+                    creds.csrf = value
+                elif name == "dn_csrf":
+                    self.base_csrf = value
 
     # ---------- API ----------
-    async def session_info(self) -> dict[str, Any]:
+    async def session_info(self, creds: Credentials | None = None) -> dict[str, Any]:
         url = f"{self.settings.base_url.rstrip('/')}/api/auth/session"
-        async with self.session.get(url, headers=self._headers()) as resp:
-            self._absorb_cookies(resp)
+        async with self.session.get(url, headers=self._headers(creds)) as resp:
+            self._absorb_cookies(resp, creds)
             body = await resp.text()
             if resp.status != 200:
-                raise UpstreamError.from_body(resp.status, body)
+                raise UpstreamError.from_body(
+                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
+                )
             try:
                 return json.loads(body)
             except ValueError:
                 raise UpstreamError(resp.status, "Phản hồi phiên không phải JSON.", "bad_response") from None
 
-    async def models(self) -> list[dict[str, Any]]:
+    async def models(self, creds: Credentials | None = None) -> list[dict[str, Any]]:
         url = f"{self.settings.base_url.rstrip('/')}/api/models"
-        async with self.session.get(url, headers=self._headers()) as resp:
-            self._absorb_cookies(resp)
+        async with self.session.get(url, headers=self._headers(creds)) as resp:
+            self._absorb_cookies(resp, creds)
             body = await resp.text()
             if resp.status != 200:
-                raise UpstreamError.from_body(resp.status, body)
+                raise UpstreamError.from_body(
+                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
+                )
             try:
                 data = json.loads(body)
             except ValueError:
@@ -209,15 +291,19 @@ class DNAgentClient:
                 )
         return out or list(FALLBACK_MODEL_INFO)
 
-    async def chat_stream(self, payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+    async def chat_stream(
+        self, payload: dict[str, Any], creds: Credentials | None = None
+    ) -> AsyncIterator[dict[str, Any]]:
         """Gửi /api/chat, yield từng object NDJSON (meta/delta/done/error)."""
         url = self.settings.chat_url
-        headers = self._headers(json_body=True, ndjson=True)
+        headers = self._headers(creds, json_body=True, ndjson=True)
         async with self.session.post(url, json=payload, headers=headers) as resp:
-            self._absorb_cookies(resp)
+            self._absorb_cookies(resp, creds)
             if resp.status != 200:
                 body = await resp.text()
-                raise UpstreamError.from_body(resp.status, body)
+                raise UpstreamError.from_body(
+                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
+                )
 
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "json" in ctype and "ndjson" not in ctype:
@@ -234,7 +320,12 @@ class DNAgentClient:
 
             if "html" in ctype:
                 body = await resp.text()
-                raise UpstreamError(502, "dn-agent trả trang HTML thay vì dữ liệu.", "bad_response", body[:500])
+                raise UpstreamError(
+                    502,
+                    "dn-agent trả trang HTML thay vì dữ liệu.",
+                    "bad_response",
+                    body[:500],
+                )
 
             async for raw_line in resp.content:
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -254,17 +345,21 @@ class DNAgentClient:
                 if etype == "error":
                     message = str(event.get("message") or event.get("error") or "dn-agent báo lỗi.")
                     raise UpstreamError(
-                        int(event.get("status") or 502), message, str(event.get("code") or "upstream_error")
+                        int(event.get("status") or 502),
+                        message,
+                        str(event.get("code") or "upstream_error"),
                     )
                 yield event
 
 
-async def probe(settings: Settings) -> tuple[bool, dict[str, Any] | str]:
+async def probe(
+    settings: Settings, creds: Credentials | None = None
+) -> tuple[bool, dict[str, Any] | str]:
     """Kiểm tra cookie còn sống không. Trả (ok, session|thông báo lỗi)."""
     client = DNAgentClient(settings)
     try:
         await client.start()
-        info = await client.session_info()
+        info = await client.session_info(creds)
         return bool(info.get("authenticated")), info
     except UpstreamError as exc:
         return False, exc.message
