@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import secrets
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -123,11 +125,18 @@ def _looks_like_challenge(status: int, headers: Any, body: str) -> bool:
 
 
 class DNAgentClient:
+    # CSRF của dn-agent sống theo phiên; giữ lại để không phải bắt tay lại mỗi request.
+    csrf_ttl = 30 * 60
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self.base_cookies: dict[str, str] = parse_cookies(settings.cookie)
         self.base_csrf: str = (settings.csrf or self.base_cookies.get("dn_csrf") or "").strip()
         self._session: aiohttp.ClientSession | None = None
+        # fingerprint phiên -> (hết hạn, csrf) và phiên -> cookie cập nhật từ upstream
+        self._csrf_cache: dict[str, tuple[float, str]] = {}
+        self._cookie_cache: dict[str, dict[str, str]] = {}
+        self._base_csrf_tried = False
 
     # ---------- vòng đời ----------
     async def __aenter__(self) -> "DNAgentClient":
@@ -203,14 +212,22 @@ class DNAgentClient:
         cookies = dict(self.base_cookies) if use_base else {}
         if creds and creds.cookies:
             cookies.update(creds.cookies)
-        if cookies:
-            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
 
         csrf = ""
-        if creds:
+        if creds is not None:
             csrf = creds.csrf or creds.cookies.get("dn_csrf", "")
         if not csrf and use_base:
             csrf = self.base_csrf
+        if not csrf:
+            csrf = cookies.get("dn_csrf", "")
+
+        # dn-agent kiểm tra CSRF kiểu double-submit: phải có cookie dn_csrf VÀ header
+        # X-CSRF-Token cùng giá trị. Chỉ gửi header mà thiếu cookie là bị 403.
+        if csrf:
+            cookies.setdefault("dn_csrf", csrf)
+
+        if cookies:
+            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
         if csrf:
             headers["X-CSRF-Token"] = csrf
 
@@ -223,6 +240,7 @@ class DNAgentClient:
         return headers
 
     def _absorb_cookies(self, resp: aiohttp.ClientResponse, creds: Credentials | None = None) -> None:
+        per_session = creds is not None and not creds.use_base
         if creds is None or creds.use_base:
             target = self.base_cookies
         else:
@@ -233,12 +251,107 @@ class DNAgentClient:
             name = name.strip()
             if sep and name in ("dn_session", "dn_csrf", "cf_clearance") and value:
                 target[name] = value
+                if per_session and creds is not None:
+                    # Giữ lại cho request sau: dn-agent có thể xoay cookie giữa chừng.
+                    store = self._cookie_cache.setdefault(creds.fingerprint, {})
+                    store[name] = value
+                    self._prune_caches()
                 if name == "dn_csrf" and creds is not None:
                     creds.csrf = value
+                    if per_session:
+                        self._csrf_cache[creds.fingerprint] = (
+                            time.time() + self.csrf_ttl,
+                            value,
+                        )
                 elif name == "dn_csrf":
                     self.base_csrf = value
 
+    # ---------- cache phiên ----------
+    max_sessions = 2048
+
+    def _prune_caches(self) -> None:
+        while len(self._csrf_cache) > self.max_sessions:
+            self._csrf_cache.pop(next(iter(self._csrf_cache)), None)
+        while len(self._cookie_cache) > self.max_sessions:
+            self._cookie_cache.pop(next(iter(self._cookie_cache)), None)
+
     # ---------- API ----------
+    async def prepare(self, creds: Credentials | None) -> Credentials:
+        """Chuẩn bị cookie + CSRF cho request.
+
+        Chế độ passthrough chỉ nhận được dn_session từ API key, nhưng dn-agent còn
+        đòi cookie dn_csrf khớp header X-CSRF-Token. Ở đây tự xin dn_csrf cho phiên
+        đó (qua /api/auth/session) rồi nhớ lại, thay vì bắt người dùng dán tay.
+        """
+        if creds is None:
+            creds = Credentials(use_base=True)
+
+        if creds.use_base:
+            if not creds.csrf:
+                creds.csrf = self.base_csrf or self.base_cookies.get("dn_csrf", "")
+            if not creds.csrf and not self._base_csrf_tried:
+                # Config chỉ lưu mỗi dn_session: tự xin dn_csrf một lần cho cả tiến trình.
+                self._base_csrf_tried = True
+                creds.csrf = await self._fetch_csrf(creds)
+                self.base_csrf = creds.csrf
+            if creds.csrf:
+                creds.cookies.setdefault("dn_csrf", creds.csrf)
+            return creds
+
+        fp = creds.fingerprint
+        for name, value in self._cookie_cache.get(fp, {}).items():
+            creds.cookies.setdefault(name, value)
+
+        csrf = creds.csrf or creds.cookies.get("dn_csrf", "")
+        if not csrf:
+            cached = self._csrf_cache.get(fp)
+            if cached and cached[0] > time.time():
+                csrf = cached[1]
+        if not csrf:
+            csrf = await self._fetch_csrf(creds)
+
+        creds.csrf = csrf
+        if csrf:
+            creds.cookies.setdefault("dn_csrf", csrf)
+        return creds
+
+    async def _fetch_csrf(self, creds: Credentials) -> str:
+        """Lấy dn_csrf: ưu tiên Set-Cookie server phát, không có thì tự phát."""
+        csrf = ""
+        try:
+            await self.session_info(creds)
+            csrf = creds.csrf or creds.cookies.get("dn_csrf", "")
+            if not csrf and creds.use_base:
+                csrf = self.base_csrf or self.base_cookies.get("dn_csrf", "")
+        except (UpstreamError, aiohttp.ClientError, asyncio.TimeoutError):
+            csrf = ""
+        if not csrf:
+            # Server không phát: tự tạo, gửi cả cookie lẫn header cùng giá trị để
+            # qua kiểu kiểm tra double-submit.
+            csrf = secrets.token_urlsafe(18)
+        self._csrf_cache[creds.fingerprint] = (time.time() + self.csrf_ttl, csrf)
+        store = self._cookie_cache.setdefault(creds.fingerprint, {})
+        store["dn_csrf"] = csrf
+        self._prune_caches()
+        return csrf
+
+    async def refresh_csrf(self, creds: Credentials) -> str:
+        """CSRF cũ bị từ chối: bỏ cache và xin lại (gọi khi gặp 403 csrf)."""
+        if creds.use_base:
+            self.base_csrf = ""
+            self.base_cookies.pop("dn_csrf", None)
+            creds.cookies.pop("dn_csrf", None)
+            creds.csrf = ""
+            self._base_csrf_tried = False
+            creds = await self.prepare(creds)
+            return creds.csrf
+        self._csrf_cache.pop(creds.fingerprint, None)
+        self._cookie_cache.get(creds.fingerprint, {}).pop("dn_csrf", None)
+        creds.cookies.pop("dn_csrf", None)
+        creds.csrf = ""
+        creds = await self.prepare(creds)
+        return creds.csrf
+
     async def session_info(self, creds: Credentials | None = None) -> dict[str, Any]:
         url = f"{self.settings.base_url.rstrip('/')}/api/auth/session"
         async with self.session.get(url, headers=self._headers(creds)) as resp:

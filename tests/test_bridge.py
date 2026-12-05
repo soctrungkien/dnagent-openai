@@ -72,7 +72,8 @@ def test_static_mode_uses_stored_cookie():
     settings = Settings(cookie="dn_session=stored-value", csrf="stored-csrf")
     client = DNAgentClient(settings)
     headers = client._headers(None)
-    assert headers["Cookie"] == "dn_session=stored-value"
+    # dn-agent kiểm tra double-submit: cookie dn_csrf phải đi kèm header.
+    assert headers["Cookie"] == "dn_session=stored-value; dn_csrf=stored-csrf"
     assert headers["X-CSRF-Token"] == "stored-csrf"
 
 

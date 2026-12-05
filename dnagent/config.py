@@ -348,16 +348,25 @@ def model_spec(model_id: str) -> ModelSpec:
     return _ALL_SPECS["dn-agent-pro"]
 
 
+_COOKIE_PREFIXES = ("dn_session=", "dn_csrf=", "cf_clearance=")
+
+
 def cookies_from_token(token: str) -> dict[str, str]:
     """Đổi API key client gửi thành cookie để dùng cho upstream.
 
     Nhận: giá trị dn_session thuần, 'dn_session=...', hoặc cả chuỗi cookie
     'dn_session=...; dn_csrf=...; cf_clearance=...'.
+
+    Giá trị session thuần có thể chứa '=' (padding base64) nên không thể cứ thấy
+    '=' là coi là chuỗi cookie — nếu vậy key 'eyJ...==' sẽ bị cắt thành cookie rác
+    và request bị 401 oan.
     """
     token = (token or "").strip().strip('"').strip("'")
     if not token:
         return {}
-    if "=" not in token:
+    lowered = token.lower()
+    looks_like_cookie_string = ";" in token or lowered.startswith(_COOKIE_PREFIXES)
+    if not looks_like_cookie_string:
         return {"dn_session": token}
     return parse_cookies(token)
 

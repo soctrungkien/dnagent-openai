@@ -34,7 +34,7 @@ from .convert import (
 )
 from .stats import Stats
 from .turnstile import TurnstileError, TurnstileSolver
-from .upstream import Credentials, DNAgentClient, UpstreamError
+from .upstream import FRIENDLY_ERRORS, Credentials, DNAgentClient, UpstreamError
 
 
 def openai_error(
@@ -64,6 +64,19 @@ def _map_status(status: int) -> int:
     if status == 413:
         return 413
     return 502
+
+
+def _is_csrf_error(exc: UpstreamError) -> bool:
+    """403 do CSRF (không phải do phiên chết) — có thể xin token mới rồi thử lại."""
+    if exc.status != 403:
+        return False
+    if "csrf" in exc.code.lower():
+        return True
+    message = exc.message.strip().lower()
+    # Câu thông báo chung cho 403 nào cũng nhắc dn_csrf -> chỉ thử lại khi lỗi thật sự về CSRF.
+    if message == FRIENDLY_ERRORS[403].strip().lower():
+        return False
+    return "csrf" in message
 
 
 class BridgeApp:
@@ -308,11 +321,15 @@ class BridgeApp:
         if creds is None:
             creds = Credentials(use_base=True)
 
+        # Passthrough: API key chỉ có dn_session, phải tự lấy dn_csrf cho phiên này.
+        creds = await self.client.prepare(creds)
+
         if self.settings.turnstile_mode == "always" and self.solver and not creds.turnstile_token:
             creds.turnstile_token = await self._solve_turnstile(creds)
 
         attempt = 0
         solved_challenge = False
+        retried_csrf = False
 
         while True:
             events = self.client.chat_stream(payload, creds)
@@ -326,6 +343,13 @@ class BridgeApp:
                 ) from None
             except UpstreamError as exc:
                 await events.aclose()
+
+                # CSRF hết hạn / bị xoay: xin token mới cho đúng phiên rồi thử lại.
+                if not retried_csrf and _is_csrf_error(exc):
+                    retried_csrf = True
+                    await self.client.refresh_csrf(creds)
+                    self.stats.log("warn", "CSRF bị từ chối — đã xin lại token cho phiên, thử lại.")
+                    continue
 
                 if exc.code == "cloudflare_challenge" and self.solver and not solved_challenge:
                     solved_challenge = True

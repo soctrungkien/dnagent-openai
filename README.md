@@ -129,8 +129,13 @@ Bearer dn_session=eyJhbGci...
 Bearer dn_session=eyJhbGci...; dn_csrf=abc...; cf_clearance=...
 ```
 
-Chuỗi càng đầy đủ càng tốt: có `dn_csrf` thì gửi kèm (một số endpoint cần),
-có `cf_clearance` thì cũng gửi để qua Cloudflare.
+Chỉ cần `dn_session` là đủ: bridge tự xin `dn_csrf` cho đúng phiên đó
+(qua `GET /api/auth/session`, giữ lại 30 phút) rồi gửi kèm cả cookie `dn_csrf`
+lẫn header `X-CSRF-Token` — đúng kiểu trình duyệt làm, nên `POST /api/chat`
+không còn bị 403 *thiếu CSRF*.
+
+Nếu key có sẵn `dn_csrf` thì bridge dùng luôn giá trị đó. Có `cf_clearance` thì
+gửi kèm để qua Cloudflare.
 
 Các chế độ khác:
 
@@ -290,6 +295,7 @@ Lệnh hữu ích:
 .venv/bin/python run.py models          # liệt kê model
 .venv/bin/python run.py chat            # chat thử trong terminal
 .venv/bin/python run.py chat -m dn-agent-max -s "Trả lời ngắn gọn"
+.venv/bin/python run.py check-api --api-key <dn_session>   # kiểm tra đúng luồng server
 ```
 
 ---
@@ -348,11 +354,13 @@ Muốn tắt hoàn toàn việc tái sử dụng: `--stateless` hoặc `DN_STATE
 | `401 Gửi API key chính là cookie dn_session` | Chưa gửi Bearer token. Header phải là `Authorization: Bearer <dn_session>`. |
 | `401 Cookie dn_session không hợp lệ hoặc đã hết hạn` | Cookie sai/hết hạn. Đăng nhập lại trên web, chép cookie mới. |
 | `403 ... Cloudflare/Turnstile` | Bật solver (`--turnstile challenge`) hoặc thêm `cf_clearance` vào cookie. |
-| `403 ... thiếu dn_csrf` | Chép thêm cookie `dn_csrf` (hoặc dán cả chuỗi cookie). |
+| `403 ... thiếu dn_csrf` | Bản ≥ 1.4.0 tự lấy `dn_csrf`; nếu vẫn lỗi, dán cả chuỗi cookie vào key. Kiểm tra bằng `python run.py check-api --api-key <key>`. |
 | `429` | dn-agent giới hạn tần suất, chờ rồi thử lại. |
 | `Không mở được tunnel` | Máy chặn DNS/ra ngoài, hoặc mạng công ty chặn. Thử mạng khác; ngrok cần authtoken. |
 | `Không mở được cổng 8000` | Cổng đang bị chiếm: `--port 8080`. |
 | Client báo base URL sai | Phải có `/v1` ở cuối: `http://127.0.0.1:8000/v1`. |
+| Chat trong CLI chạy được nhưng gọi API thì lỗi | Thường là thiếu `dn_csrf` khi key chỉ có `dn_session` — bản ≥ 1.4.0 đã tự lấy. Chạy `python run.py check-api --api-key <key>` để thấy tắc ở bước nào. |
+| Key là chuỗi dài kết thúc bằng `=` vẫn bị 401 | Bản ≥ 1.4.0 nhận đúng giá trị `dn_session` có padding `=`; bản cũ cắt nhầm thành chuỗi cookie. |
 
 ---
 

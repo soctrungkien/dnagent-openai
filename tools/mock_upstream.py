@@ -16,15 +16,23 @@ STATE: dict[str, object] = {"chats": [], "counter": 0, "flaky": 0}
 TASKS: dict[str, dict[str, int]] = {}
 
 
+def cookies_of(request: web.Request) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in request.headers.get("Cookie", "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep:
+            out[name.strip()] = value.strip()
+    return out
+
+
 def authed(request: web.Request) -> bool:
-    cookie = request.headers.get("Cookie", "")
-    return "dn_session=demo" in cookie
+    return cookies_of(request).get("dn_session") == "demo"
 
 
 async def session(request: web.Request) -> web.Response:
     if not authed(request):
         return web.json_response({"authenticated": False, "user": None})
-    return web.json_response(
+    resp = web.json_response(
         {
             "authenticated": True,
             "user": {"id": "u_1", "email": "demo@example.com", "name": "Demo", "plan": "premium"},
@@ -32,6 +40,10 @@ async def session(request: web.Request) -> web.Response:
             "turnstileSiteKey": "0xMOCK-SITEKEY",
         }
     )
+    # Giống dn-agent: phát dn_csrf nếu client chưa có, để bridge tự lấy được.
+    if not cookies_of(request).get("dn_csrf"):
+        resp.headers.add("Set-Cookie", "dn_csrf=MOCK-MINTED-CSRF; Path=/; SameSite=Lax")
+    return resp
 
 
 async def models(request: web.Request) -> web.Response:
@@ -54,6 +66,17 @@ async def chat(request: web.Request) -> web.StreamResponse:
         return web.json_response(
             {"error": {"code": "unauthenticated", "message": "Authentication required."}}, status=401
         )
+    # dn-agent kiểm tra CSRF kiểu double-submit: cookie dn_csrf phải khớp header.
+    cookies = cookies_of(request)
+    if not cookies.get("dn_csrf"):
+        return web.json_response(
+            {"error": {"code": "csrf_missing", "message": "Missing csrf token"}}, status=403
+        )
+    if request.headers.get("X-CSRF-Token", "") != cookies["dn_csrf"]:
+        return web.json_response(
+            {"error": {"code": "csrf_invalid", "message": "Invalid csrf token"}}, status=403
+        )
+
     body = await request.json()
 
     # Giả lập thử thách Cloudflare: chưa có token Turnstile thì trả 403.

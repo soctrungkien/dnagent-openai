@@ -21,6 +21,7 @@ from .config import (
     FALLBACK_MODEL_INFO,
     Settings,
     api_key_hint,
+    cookies_from_token,
     model_spec,
     parse_cookies,
     resolve_model,
@@ -42,7 +43,7 @@ from .ui import (
     print_startup,
     print_warn,
 )
-from .upstream import DNAgentClient, UpstreamError, probe
+from .upstream import Credentials, DNAgentClient, UpstreamError, probe
 
 MENU = """
 [bold cyan]1[/]  ▶  Khởi động server OpenAI-compatible
@@ -51,6 +52,7 @@ MENU = """
 [bold cyan]4[/]  📋 Xem danh sách model
 [bold cyan]5[/]  💬 Chat thử trong terminal
 [bold cyan]6[/]  ⚙  Xem cấu hình / tunnel
+[bold cyan]7[/]  🧪 Kiểm tra API key (đúng luồng server)
 [bold cyan]0[/]  ✕  Thoát
 """
 
@@ -316,6 +318,98 @@ async def cmd_chat(settings: Settings, model: str | None, system: str | None) ->
     return 0
 
 
+async def cmd_check_api(settings: Settings, key: str | None, model: str | None) -> int:
+    """Chạy đúng luồng server dùng cho một API key, in từng bước để biết tắc ở đâu."""
+    con = console()
+    print_banner(con, settings)
+
+    token = (key or Prompt.ask("[bold]API key (cookie dn_session)[/]", password=True)).strip()
+    if not token:
+        print_err(con, "Chưa nhập API key.")
+        return 2
+
+    requested = resolve_model(model, settings.default_model)
+    spec = model_spec(requested)
+    creds = Credentials(cookies=cookies_from_token(token))
+
+    table = Table(box=None, pad_edge=False, show_header=False, border_style="grey35")
+    table.add_column("", no_wrap=True, width=3)
+    table.add_column("Bước", style="bold white", no_wrap=True)
+    table.add_column("Kết quả", style="grey70")
+
+    def step(ok: bool, name: str, detail: str = "") -> None:
+        table.add_row("✓" if ok else "✗", name, detail)
+
+    client = DNAgentClient(settings)
+    await client.start()
+    hint = ""
+    exit_code = 1
+    try:
+        if not creds.session:
+            step(False, "Đọc API key", "không tìm thấy dn_session trong key")
+            hint = "Key phải là giá trị dn_session (hoặc chuỗi cookie dn_session=...; dn_csrf=...)."
+        else:
+            step(True, "Đọc API key", f"dn_session dài {len(creds.session)} ký tự")
+
+            creds = await client.prepare(creds)
+            step(bool(creds.csrf), "CSRF cho phiên", "đã có dn_csrf" if creds.csrf else "không lấy được")
+
+            try:
+                info = await client.session_info(creds)
+                authed = bool(info.get("authenticated"))
+                step(authed, "Cookie còn sống", "authenticated=true" if authed else "authenticated=false")
+                if not authed:
+                    hint = "Cookie hết hạn hoặc chưa đúng. Lấy lại dn_session từ trình duyệt."
+            except UpstreamError as exc:
+                step(False, "Kiểm tra phiên", f"{exc.status}: {exc.message[:120]}")
+                hint = exc.message
+
+            payload: dict[str, Any] = {
+                "content": "ping",
+                "model": spec.upstream,
+                "savePreference": False,
+            }
+            if spec.reasoning:
+                payload["reasoning"] = spec.reasoning
+
+            parts: list[str] = []
+            try:
+                async for event in client.chat_stream(payload, creds):
+                    etype = str(event.get("type") or event.get("event") or "").lower()
+                    if etype in ("delta", ""):
+                        piece = extract_text(event)
+                        if piece:
+                            parts.append(piece)
+                    elif etype == "done":
+                        break
+                answer = "".join(parts)
+                step(bool(answer), "Gửi tin nhắn", f"{len(answer)} ký tự trả về" if answer else "không có nội dung")
+                if answer:
+                    exit_code = 0
+                    con.print(
+                        Panel(
+                            Text(answer[:400], style="white"),
+                            title=f"[bold {ACCENT2}]dn-agent trả lời[/]",
+                            border_style="grey35",
+                            padding=(0, 1),
+                        )
+                    )
+                else:
+                    hint = "Kết nối được nhưng không có nội dung trả về. Thử model khác hoặc kiểm tra hạn mức gói."
+            except UpstreamError as exc:
+                step(False, "Gửi tin nhắn", f"{exc.status}: {exc.message[:160]}")
+                hint = exc.message
+    finally:
+        await client.close()
+
+    con.print(table)
+    if hint:
+        print_err(con, hint)
+    elif exit_code == 0:
+        print_ok(con, "API key dùng được: chat qua /v1/chat/completions chạy bình thường.")
+    return exit_code
+
+
 async def run_server(settings: Settings, force: bool = False) -> int:
     con = console()
     stats = Stats()
@@ -417,7 +511,7 @@ def menu(settings: Settings) -> int:
         )
         choice = Prompt.ask(
             "[bold]Chọn[/]",
-            choices=["0", "1", "2", "3", "4", "5", "6"],
+            choices=["0", "1", "2", "3", "4", "5", "6", "7"],
             default="1",
             show_choices=False,
         )
@@ -434,6 +528,8 @@ def menu(settings: Settings) -> int:
             asyncio.run(cmd_models(settings))
         elif choice == "5":
             asyncio.run(cmd_chat(settings, None, None))
+        elif choice == "7":
+            asyncio.run(cmd_check_api(settings, None, None))
         elif choice == "6":
             con.print(
                 kv_panel(
@@ -457,7 +553,7 @@ def menu(settings: Settings) -> int:
                 )
             )
             Prompt.ask("[grey58]Nhấn Enter để quay lại[/]", default="", show_default=False)
-        if choice in ("1", "3", "4", "5"):
+        if choice in ("1", "3", "4", "5", "7"):
             Prompt.ask("[grey58]Nhấn Enter để quay lại menu[/]", default="", show_default=False)
 
 
@@ -508,6 +604,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     models = sub.add_parser("models", help="Liệt kê model")
     models.add_argument("-m", "--model", default=None, help=argparse.SUPPRESS)
+
+    check_api = sub.add_parser(
+        "check-api", help="Kiểm tra một API key qua đúng luồng server (session + chat)"
+    )
+    check_api.add_argument("--api-key", dest="check_key", default=None, help="API key (cookie dn_session)")
+    check_api.add_argument("-m", "--model", default=None, help="Model dùng để thử")
 
     chat = sub.add_parser("chat", help="Chat thử trong terminal")
     chat.add_argument("-m", "--model", default=None, help="Model dùng để chat")
@@ -575,6 +677,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "models":
         try:
             return asyncio.run(cmd_models(settings))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "check-api":
+        try:
+            return asyncio.run(cmd_check_api(settings, args.check_key, args.model))
         except KeyboardInterrupt:
             return 130
     if args.command == "chat":
