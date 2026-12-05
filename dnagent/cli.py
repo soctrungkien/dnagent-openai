@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import signal
+import time
 from typing import Any
 
 from aiohttp import web
@@ -43,6 +44,7 @@ from .ui import (
     print_startup,
     print_warn,
 )
+from .proxy import ProxyPool, parse_proxy
 from .upstream import Credentials, DNAgentClient, UpstreamError, probe
 
 MENU = """
@@ -53,6 +55,7 @@ MENU = """
 [bold cyan]5[/]  💬 Chat thử trong terminal
 [bold cyan]6[/]  ⚙  Xem cấu hình / tunnel
 [bold cyan]7[/]  🧪 Kiểm tra API key (đúng luồng server)
+[bold cyan]8[/]  🌐 Proxy (danh sách / tự lấy / kiểm tra)
 [bold cyan]0[/]  ✕  Thoát
 """
 
@@ -410,6 +413,110 @@ async def cmd_check_api(settings: Settings, key: str | None, model: str | None) 
     return exit_code
 
 
+async def cmd_proxy(settings: Settings, action: str = "status", values: list[str] | None = None) -> int:
+    """Quản lý proxy: thêm / đặt nguồn list / xoá / kiểm tra."""
+    con = console()
+    values = values or []
+
+    if action == "add":
+        if not values:
+            print_err(con, "Cần ít nhất một proxy, ví dụ: dnagent proxy add 1.2.3.4:8080")
+            return 2
+        added = 0
+        for raw in values:
+            spec = parse_proxy(raw)
+            if not spec:
+                print_warn(con, f"Bỏ qua (không đọc được): {raw}")
+                continue
+            if spec.key not in settings.proxies:
+                settings.proxies.append(spec.key)
+                added += 1
+        settings.proxy_mode = "static" if settings.proxy_mode == "off" else settings.proxy_mode
+        settings.save()
+        print_ok(con, f"Đã thêm {added} proxy. Tổng: {len(settings.proxies)}.")
+        return 0
+
+    if action in ("list", "source"):
+        if not values:
+            print_err(con, "Cần URL hoặc đường dẫn file danh sách proxy.")
+            return 2
+        for url in values:
+            if url not in settings.proxy_lists:
+                settings.proxy_lists.append(url)
+        settings.proxy_mode = "auto"
+        settings.save()
+        print_ok(con, f"Đã đặt {len(settings.proxy_lists)} nguồn, chế độ auto (tự tải + lọc sống).")
+        return 0
+
+    if action == "remove":
+        if not values:
+            print_err(con, "Cần proxy cần xoá (hoặc 'all').")
+            return 2
+        if values[0] == "all":
+            settings.proxies = []
+            settings.proxy_lists = []
+            settings.proxy_mode = "off"
+            settings.save()
+            print_ok(con, "Đã xoá toàn bộ proxy.")
+            return 0
+        before = len(settings.proxies)
+        settings.proxies = [p for p in settings.proxies if all(v not in p for v in values)]
+        settings.save()
+        print_ok(con, f"Đã xoá {before - len(settings.proxies)} proxy.")
+        return 0
+
+    if action == "mode":
+        if not values or values[0] not in ("off", "static", "auto"):
+            print_err(con, "Dùng: dnagent proxy mode off|static|auto")
+            return 2
+        settings.proxy_mode = values[0]
+        settings.save()
+        print_ok(con, f"Chế độ proxy: {settings.proxy_mode}")
+        return 0
+
+    # status / test: tải danh sách và kiểm tra thật
+    pool = ProxyPool(settings)
+    if not pool.enabled:
+        con.print("[grey58]Proxy đang tắt (mode=off).[/]")
+        con.print(
+            "[grey58]Bật bằng: dnagent proxy list <url_list>  ·  hoặc  dnagent proxy add 1.2.3.4:8080[/]"
+        )
+        return 0
+
+    with con.status("[grey58]Đang tải danh sách + kiểm tra proxy sống…[/]", spinner="dots"):
+        try:
+            await pool.refresh(force=True)
+        except Exception as exc:  # noqa: BLE001
+            print_err(con, f"Không nạp được proxy: {exc.__class__.__name__}")
+            return 1
+
+    status = pool.status()
+    rows = sorted(pool.snapshot(), key=lambda item: item[1].latency or 99.0)
+    alive = [(spec, health) for spec, health in rows if health.usable(time.time())]
+    table = Table(title="PROXY", border_style="grey35", pad_edge=False)
+    table.add_column("#", style="grey58", justify="right")
+    table.add_column("Proxy", style="white")
+    table.add_column("ms", justify="right")
+    table.add_column("ok/fail", justify="right", style="grey58")
+    for index, (spec, health) in enumerate(alive[:15], start=1):
+        table.add_row(
+            str(index),
+            spec.masked(),
+            f"{int(health.latency * 1000)}" if health.latency else "-",
+            f"{health.ok}/{health.fail}",
+        )
+    con.print(table)
+    con.print(
+        f"[grey58]mode={status['mode']} · chiến lược={status['strategy']} · "
+        f"sống {status['alive']}/{status['total']} · chết {status['dead']} · "
+        f"làm mới mỗi {int(status['refresh_interval'])}s · "
+        f"dự phòng trực tiếp: {'có' if status['fallback_direct'] else 'không'}[/]"
+    )
+    for source, note in status["sources"].items():
+        con.print(f"[grey58]· {source}: {note}[/]")
+    return 0
+
+
 async def run_server(settings: Settings, force: bool = False) -> int:
     con = console()
     stats = Stats()
@@ -511,7 +618,7 @@ def menu(settings: Settings) -> int:
         )
         choice = Prompt.ask(
             "[bold]Chọn[/]",
-            choices=["0", "1", "2", "3", "4", "5", "6", "7"],
+            choices=["0", "1", "2", "3", "4", "5", "6", "7", "8"],
             default="1",
             show_choices=False,
         )
@@ -530,6 +637,16 @@ def menu(settings: Settings) -> int:
             asyncio.run(cmd_chat(settings, None, None))
         elif choice == "7":
             asyncio.run(cmd_check_api(settings, None, None))
+        elif choice == "8":
+            con.print(
+                "[grey58]Enter = xem & kiểm tra · hoặc gõ: add <proxy> · list <url> · "
+                "mode off|static|auto · remove all[/]"
+            )
+            raw = Prompt.ask("[bold]proxy[/]", default="", show_default=False).strip()
+            parts = raw.split()
+            action = parts[0] if parts and parts[0] in ("add", "list", "source", "remove", "mode", "test", "status") else "status"
+            values = parts[1:] if action != "status" or parts else []
+            asyncio.run(cmd_proxy(settings, action, values))
         elif choice == "6":
             con.print(
                 kv_panel(
@@ -549,11 +666,20 @@ def menu(settings: Settings) -> int:
                         "API key": settings.masked_key(),
                         "Tunnel": settings.tunnel,
                         "Ngrok token": "có" if settings.ngrok_authtoken else "chưa có",
+                        "Proxy": (
+                            "off"
+                            if settings.proxy_mode == "off"
+                            else f"{settings.proxy_mode} · {len(settings.proxies)} proxy · "
+                            f"{len(settings.proxy_lists)} nguồn · {settings.proxy_strategy}"
+                        ),
+                        "Kiểm tra proxy": (
+                            f"{'có' if settings.proxy_validate else 'không'} · {settings.proxy_test_url}"
+                        ),
                     },
                 )
             )
             Prompt.ask("[grey58]Nhấn Enter để quay lại[/]", default="", show_default=False)
-        if choice in ("1", "3", "4", "5", "7"):
+        if choice in ("1", "3", "4", "5", "7", "8"):
             Prompt.ask("[grey58]Nhấn Enter để quay lại menu[/]", default="", show_default=False)
 
 
@@ -595,6 +721,35 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--csrf", default=None, help="Giá trị dn_csrf")
     serve.add_argument("--ngrok-token", default=None, help="Authtoken ngrok")
     serve.add_argument("--stateless", action="store_true", help="Không nối hội thoại, nhồi lịch sử vào prompt")
+    serve.add_argument(
+        "--proxy",
+        action="append",
+        default=None,
+        metavar="PROXY",
+        help="Proxy cố định, dùng được nhiều lần (vd 1.2.3.4:8080 hoặc socks5://user:pass@1.2.3.4:1080)",
+    )
+    serve.add_argument(
+        "--proxy-list",
+        action="append",
+        default=None,
+        metavar="URL",
+        help="Nguồn danh sách proxy (URL, file local), dùng được nhiều lần — tự tải + lọc con sống",
+    )
+    serve.add_argument("--proxy-mode", choices=["off", "static", "auto"], default=None, help="off / static / auto")
+    serve.add_argument(
+        "--proxy-strategy",
+        choices=["sticky", "round-robin", "random"],
+        default=None,
+        help="sticky=mỗi phiên bám 1 proxy (mặc định), round-robin, random",
+    )
+    serve.add_argument("--proxy-scheme", choices=["http", "https", "socks4", "socks5"], default=None, help="Scheme cho dòng không ghi scheme")
+    serve.add_argument("--no-proxy-validate", action="store_true", help="Không kiểm tra sống trước khi dùng (nhanh hơn, nhiều con chết)")
+    serve.add_argument("--proxy-test-url", default=None, help="URL dùng để kiểm tra proxy")
+    serve.add_argument("--proxy-refresh", type=float, default=None, help="Giây giữa hai lần tự tải lại danh sách (0=tắt)")
+    serve.add_argument("--proxy-tries", type=int, default=None, help="Số proxy thử cho một request (mặc định 3)")
+    serve.add_argument("--proxy-timeout", type=float, default=None, help="Timeout kiểm tra/kết nối proxy (giây)")
+    serve.add_argument("--proxy-concurrency", type=int, default=None, help="Số proxy kiểm tra song song")
+    serve.add_argument("--no-proxy-fallback", action="store_true", help="Không cho đi trực tiếp khi hết proxy sống")
     serve.add_argument("--force", action="store_true", help="Khởi động dù cookie chưa kiểm tra được")
 
     cookie = sub.add_parser("set-cookie", aliases=["cookie"], help="Lưu cookie dn_session")
@@ -610,6 +765,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_api.add_argument("--api-key", dest="check_key", default=None, help="API key (cookie dn_session)")
     check_api.add_argument("-m", "--model", default=None, help="Model dùng để thử")
+
+    proxy = sub.add_parser("proxy", help="Quản lý proxy: thêm, nguồn list, kiểm tra")
+    proxy.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "test", "add", "list", "source", "remove", "mode"],
+        help="status/test=xem & kiểm tra · add=thêm proxy · list=đặt nguồn danh sách · remove=all xoá hết · mode=off|static|auto",
+    )
+    proxy.add_argument("values", nargs="*", help="Proxy / URL / chế độ")
 
     chat = sub.add_parser("chat", help="Chat thử trong terminal")
     chat.add_argument("-m", "--model", default=None, help="Model dùng để chat")
@@ -648,6 +813,34 @@ def _apply_args(settings: Settings, args: argparse.Namespace) -> Settings:
         settings.csrf = args.csrf
     if getattr(args, "stateless", False):
         settings.stateless = True
+
+    # ---------- proxy ----------
+    if getattr(args, "proxy", None):
+        for raw in args.proxy:
+            spec = parse_proxy(raw)
+            if spec and spec.key not in settings.proxies:
+                settings.proxies.append(spec.key)
+        if settings.proxy_mode == "off":
+            settings.proxy_mode = "static"
+    if getattr(args, "proxy_list", None):
+        for url in args.proxy_list:
+            if url not in settings.proxy_lists:
+                settings.proxy_lists.append(url)
+        settings.proxy_mode = "auto"
+    if getattr(args, "proxy_mode", None):
+        settings.proxy_mode = args.proxy_mode
+    if getattr(args, "proxy_strategy", None):
+        settings.proxy_strategy = args.proxy_strategy
+    if getattr(args, "proxy_scheme", None):
+        settings.proxy_scheme = args.proxy_scheme
+    if getattr(args, "no_proxy_validate", False):
+        settings.proxy_validate = False
+    if getattr(args, "no_proxy_fallback", False):
+        settings.proxy_fallback_direct = False
+    for attr in ("proxy_test_url", "proxy_refresh", "proxy_tries", "proxy_timeout", "proxy_concurrency"):
+        value = getattr(args, attr, None)
+        if value not in (None, ""):
+            setattr(settings, attr, value)
     return settings
 
 
@@ -658,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     settings.base_url = settings.base_url.rstrip("/")
 
     if args.command in ("serve",):
-        if args.cookie:
+        if args.cookie or args.proxy or args.proxy_list:
             settings.save()
         try:
             return asyncio.run(run_server(settings, force=args.force))
@@ -682,6 +875,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-api":
         try:
             return asyncio.run(cmd_check_api(settings, args.check_key, args.model))
+        except KeyboardInterrupt:
+            return 130
+    if args.command == "proxy":
+        try:
+            return asyncio.run(cmd_proxy(settings, args.action, args.values))
         except KeyboardInterrupt:
             return 130
     if args.command == "chat":

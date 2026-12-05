@@ -97,6 +97,13 @@ def render_settings_panel(settings: Settings) -> Panel:
         else "off",
     )
     table.add_row("Tunnel", settings.tunnel)
+    if settings.proxy_mode == "off":
+        proxy_text = "off (đi trực tiếp)"
+    elif settings.proxy_mode == "static":
+        proxy_text = f"static · {len(settings.proxies)} proxy"
+    else:
+        proxy_text = f"auto · {len(settings.proxy_lists)} nguồn · {settings.proxy_strategy}"
+    table.add_row("Proxy", proxy_text)
     return Panel(table, title="[bold cyan]CẤU HÌNH[/]", border_style="grey35", padding=(0, 1))
 
 

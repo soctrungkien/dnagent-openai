@@ -14,6 +14,7 @@ from typing import Any
 import aiohttp
 
 from .config import FALLBACK_MODEL_INFO, Settings, parse_cookies
+from .proxy import ProxyPool, ProxySpec, socks_connector
 
 CHALLENGE_MARKERS = (
     "just a moment",
@@ -137,6 +138,9 @@ class DNAgentClient:
         self._csrf_cache: dict[str, tuple[float, str]] = {}
         self._cookie_cache: dict[str, dict[str, str]] = {}
         self._base_csrf_tried = False
+        # Proxy: pool tự tải danh sách + xoay vòng; session riêng cho socks.
+        self.proxies = ProxyPool(settings)
+        self._socks_sessions: dict[str, aiohttp.ClientSession] = {}
 
     # ---------- vòng đời ----------
     async def __aenter__(self) -> "DNAgentClient":
@@ -166,19 +170,31 @@ class DNAgentClient:
             cookie_jar=aiohttp.DummyCookieJar(),  # tự quản cookie để không bị trùng
             read_bufsize=64 * 1024,
         )
+        await self.proxies.start()
 
     async def warmup(self) -> None:
         """Mở sẵn kết nối + TLS tới dn-agent để request đầu không phải bắt tay lại."""
         url = f"{self.settings.base_url.rstrip('/')}/api/status"
         try:
-            async with self.session.get(
-                url, headers=self._headers(), timeout=aiohttp.ClientTimeout(total=8)
+            attempts = await self._attempts()
+            proxy = attempts[0] if attempts else None
+            async with self._request_cm(
+                proxy,
+                "GET",
+                url,
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=8),
             ) as resp:
                 await resp.read()
         except Exception:  # noqa: BLE001 - warmup hỏng không được chặn server
             pass
 
     async def close(self) -> None:
+        await self.proxies.stop()
+        for session in list(self._socks_sessions.values()):
+            if not session.closed:
+                await session.close()
+        self._socks_sessions.clear()
         if self._session and not self._session.closed:
             await self._session.close()
 
@@ -187,6 +203,95 @@ class DNAgentClient:
         if not self._session or self._session.closed:
             raise RuntimeError("Client chưa start()")
         return self._session
+
+    # ---------- proxy / transport ----------
+    def _socks_session(self, proxy: ProxySpec) -> aiohttp.ClientSession:
+        """Session riêng cho socks4/5 (aiohttp chỉ nhận socks qua connector)."""
+        session = self._socks_sessions.get(proxy.key)
+        if session and not session.closed:
+            return session
+        session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(
+                total=None, connect=15, sock_connect=15, sock_read=self.settings.timeout
+            ),
+            connector=socks_connector(proxy),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            read_bufsize=64 * 1024,
+        )
+        while len(self._socks_sessions) >= 16:  # giữ tối đa 16 session socks
+            _, oldest = self._socks_sessions.popitem()
+            if not oldest.closed:
+                asyncio.get_running_loop().create_task(oldest.close())
+        self._socks_sessions[proxy.key] = session
+        return session
+
+    def _request_cm(self, proxy: ProxySpec | None, method: str, url: str, **kwargs: Any) -> Any:
+        """Mở request đi qua proxy đã chọn (None = trực tiếp)."""
+        if proxy is not None and proxy.is_socks:
+            return self._socks_session(proxy).request(method, url, **kwargs)
+        extra = proxy.aiohttp_kwargs() if proxy is not None else {}
+        return self.session.request(method, url, **extra, **kwargs)
+
+    async def _attempts(self, creds: Credentials | None = None) -> list[ProxySpec | None]:
+        """Danh sách proxy sẽ thử cho request này, kèm bước đi trực tiếp nếu được phép."""
+        if not self.proxies.enabled:
+            return [None]
+
+        fingerprint = creds.fingerprint if creds else ""
+        out: list[ProxySpec | None] = []
+        tried: set[str] = set()
+        for _ in range(self.settings.proxy_tries):
+            proxy = await self.proxies.next_proxy(fingerprint, tried)
+            if proxy is None:
+                break
+            tried.add(proxy.key)
+            out.append(proxy)
+
+        if not out and not self.settings.proxy_fallback_direct:
+            raise UpstreamError(
+                502,
+                "Không có proxy nào sống. Sửa danh sách proxy hoặc bật đi trực tiếp.",
+                "proxy_unavailable",
+            )
+        if self.settings.proxy_fallback_direct:
+            out.append(None)
+        return out
+
+    async def _http_get(
+        self, url: str, creds: Credentials | None = None, *, timeout: float | None = None
+    ) -> tuple[int, Any, str]:
+        """GET có xoay proxy: proxy chết thì nhảy con khác, cuối cùng mới đi trực tiếp."""
+        attempts = await self._attempts(creds)
+        last_exc: BaseException | None = None
+        for proxy in attempts:
+            try:
+                async with self._request_cm(
+                    proxy,
+                    "GET",
+                    url,
+                    headers=self._headers(creds),
+                    timeout=aiohttp.ClientTimeout(total=timeout or max(20.0, self.settings.proxy_timeout * 4)),
+                ) as resp:
+                    self._absorb_cookies(resp, creds)
+                    body = await resp.text()
+                    if proxy is not None:
+                        if resp.status == 407:
+                            self.proxies.report_fail(proxy, "HTTP 407 (proxy cần xác thực)")
+                            continue
+                        if resp.status in (502, 503, 504):
+                            self.proxies.report_fail(proxy, f"HTTP {resp.status}")
+                        else:
+                            self.proxies.report_ok(proxy)
+                    return resp.status, resp.headers, body
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                if proxy is None:
+                    raise
+                self.proxies.report_fail(proxy, exc.__class__.__name__)
+                last_exc = exc
+                continue
+        raise UpstreamError(
+            502, "Không kết nối được tới dn-agent qua proxy nào.", "proxy_error"
+        ) from last_exc
 
     # ---------- header ----------
     def _headers(
@@ -354,31 +459,27 @@ class DNAgentClient:
 
     async def session_info(self, creds: Credentials | None = None) -> dict[str, Any]:
         url = f"{self.settings.base_url.rstrip('/')}/api/auth/session"
-        async with self.session.get(url, headers=self._headers(creds)) as resp:
-            self._absorb_cookies(resp, creds)
-            body = await resp.text()
-            if resp.status != 200:
-                raise UpstreamError.from_body(
-                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
-                )
-            try:
-                return json.loads(body)
-            except ValueError:
-                raise UpstreamError(resp.status, "Phản hồi phiên không phải JSON.", "bad_response") from None
+        status, headers, body = await self._http_get(url, creds)
+        if status != 200:
+            raise UpstreamError.from_body(
+                status, body, challenge=_looks_like_challenge(status, headers, body)
+            )
+        try:
+            return json.loads(body)
+        except ValueError:
+            raise UpstreamError(status, "Phản hồi phiên không phải JSON.", "bad_response") from None
 
     async def models(self, creds: Credentials | None = None) -> list[dict[str, Any]]:
         url = f"{self.settings.base_url.rstrip('/')}/api/models"
-        async with self.session.get(url, headers=self._headers(creds)) as resp:
-            self._absorb_cookies(resp, creds)
-            body = await resp.text()
-            if resp.status != 200:
-                raise UpstreamError.from_body(
-                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
-                )
-            try:
-                data = json.loads(body)
-            except ValueError:
-                return list(FALLBACK_MODEL_INFO)
+        status, headers, body = await self._http_get(url, creds)
+        if status != 200:
+            raise UpstreamError.from_body(
+                status, body, challenge=_looks_like_challenge(status, headers, body)
+            )
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return list(FALLBACK_MODEL_INFO)
 
         items = data.get("models") if isinstance(data, dict) else data
         if not isinstance(items, list):
@@ -404,65 +505,117 @@ class DNAgentClient:
                 )
         return out or list(FALLBACK_MODEL_INFO)
 
+    async def _iter_events(self, resp: aiohttp.ClientResponse) -> AsyncIterator[dict[str, Any]]:
+        """Đọc NDJSON từ một response đã mở."""
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "json" in ctype and "ndjson" not in ctype:
+            body = await resp.text()
+            # Có server trả JSON một cục cho request không stream.
+            try:
+                data = json.loads(body)
+            except ValueError:
+                raise UpstreamError(502, "dn-agent trả dữ liệu không đọc được.", "bad_response") from None
+            if isinstance(data, dict) and data.get("error"):
+                raise UpstreamError.from_body(200, body)
+            yield data
+            return
+
+        if "html" in ctype:
+            body = await resp.text()
+            raise UpstreamError(
+                502,
+                "dn-agent trả trang HTML thay vì dữ liệu.",
+                "bad_response",
+                body[:500],
+            )
+
+        async for raw_line in resp.content:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if line in ("[DONE]", "done"):
+                break
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            etype = str(event.get("type") or event.get("event") or "").lower()
+            if etype == "error":
+                message = str(event.get("message") or event.get("error") or "dn-agent báo lỗi.")
+                raise UpstreamError(
+                    int(event.get("status") or 502),
+                    message,
+                    str(event.get("code") or "upstream_error"),
+                )
+            yield event
+
     async def chat_stream(
         self, payload: dict[str, Any], creds: Credentials | None = None
     ) -> AsyncIterator[dict[str, Any]]:
-        """Gửi /api/chat, yield từng object NDJSON (meta/delta/done/error)."""
+        """Gửi /api/chat, yield từng object NDJSON (meta/delta/done/error).
+
+        Proxy chết giữa lúc mở kết nối thì nhảy sang proxy kế tiếp; đã trả được
+        chữ nào rồi thì không thử lại để client không nhận trùng nội dung.
+        """
         url = self.settings.chat_url
         headers = self._headers(creds, json_body=True, ndjson=True)
-        async with self.session.post(url, json=payload, headers=headers) as resp:
-            self._absorb_cookies(resp, creds)
-            if resp.status != 200:
-                body = await resp.text()
-                raise UpstreamError.from_body(
-                    resp.status, body, challenge=_looks_like_challenge(resp.status, resp.headers, body)
-                )
+        attempts = await self._attempts(creds)
+        yielded = False
+        last_exc: BaseException | None = None
 
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if "json" in ctype and "ndjson" not in ctype:
-                body = await resp.text()
-                # Có server trả JSON một cục cho request không stream.
-                try:
-                    data = json.loads(body)
-                except ValueError:
-                    raise UpstreamError(502, "dn-agent trả dữ liệu không đọc được.", "bad_response") from None
-                if isinstance(data, dict) and data.get("error"):
-                    raise UpstreamError.from_body(200, body)
-                yield data
+        for proxy in attempts:
+            try:
+                async with self._request_cm(
+                    proxy,
+                    "POST",
+                    url,
+                    json=payload,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(
+                        total=None, connect=15, sock_connect=15, sock_read=self.settings.timeout
+                    ),
+                ) as resp:
+                    self._absorb_cookies(resp, creds)
+                    if proxy is not None:
+                        if resp.status == 407:
+                            self.proxies.report_fail(proxy, "HTTP 407 (proxy cần xác thực)")
+                            continue
+                        if resp.status in (502, 503, 504):
+                            self.proxies.report_fail(proxy, f"HTTP {resp.status}")
+                        else:
+                            self.proxies.report_ok(proxy)
+                    if resp.status != 200:
+                        body = await resp.text()
+                        raise UpstreamError.from_body(
+                            resp.status,
+                            body,
+                            challenge=_looks_like_challenge(resp.status, resp.headers, body),
+                        )
+
+                    async for event in self._iter_events(resp):
+                        yielded = True
+                        yield event
                 return
-
-            if "html" in ctype:
-                body = await resp.text()
-                raise UpstreamError(
-                    502,
-                    "dn-agent trả trang HTML thay vì dữ liệu.",
-                    "bad_response",
-                    body[:500],
-                )
-
-            async for raw_line in resp.content:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                if line.startswith("data:"):
-                    line = line[5:].strip()
-                if line in ("[DONE]", "done"):
-                    break
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                etype = str(event.get("type") or event.get("event") or "").lower()
-                if etype == "error":
-                    message = str(event.get("message") or event.get("error") or "dn-agent báo lỗi.")
+            except UpstreamError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                if proxy is None or yielded:
                     raise UpstreamError(
-                        int(event.get("status") or 502),
-                        message,
-                        str(event.get("code") or "upstream_error"),
-                    )
-                yield event
+                        504,
+                        "dn-agent không phản hồi kịp. Kiểm tra mạng/proxy rồi thử lại.",
+                        "upstream_timeout",
+                    ) from exc
+                self.proxies.report_fail(proxy, exc.__class__.__name__)
+                last_exc = exc
+                continue
+
+        raise UpstreamError(
+            502, "Không kết nối được tới dn-agent qua proxy nào.", "proxy_error"
+        ) from last_exc
 
 
 async def probe(

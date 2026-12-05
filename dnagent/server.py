@@ -85,6 +85,7 @@ class BridgeApp:
         self.stats = stats
         self.cache = ConversationCache()
         self.client = DNAgentClient(settings)
+        self.client.proxies.log = lambda level, message: self.stats.log(level, message)
         self._models_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
         self.solver: TurnstileSolver | None = (
             TurnstileSolver(
@@ -212,8 +213,21 @@ class BridgeApp:
                 "requests": self.stats.requests,
                 "errors": self.stats.errors,
                 "tunnel": self.stats.tunnel_url,
+                "proxy": self._proxy_summary(),
             }
         )
+
+    def _proxy_summary(self) -> dict[str, Any]:
+        pool = self.client.proxies
+        status = pool.status()
+        return {
+            "mode": status["mode"],
+            "strategy": status["strategy"],
+            "alive": status["alive"],
+            "total": status["total"],
+            "refresh_interval": status["refresh_interval"],
+            "fallback_direct": status["fallback_direct"],
+        }
 
     async def list_models(self, request: web.Request) -> web.Response:
         ok, _creds = self._resolve_credentials(request)

@@ -112,6 +112,84 @@ Dùng địa chỉ đó thay cho `127.0.0.1` ở mọi client.
 
 Binary được tải vào `~/.config/dnagent/bin/` ở lần chạy đầu.
 
+### Proxy — IP xoay, tự lấy list
+
+dn-agent chặn IP datacenter (Vercel checkpoint), nên IP máy chạy bridge rất quan trọng.
+Bridge có hai kiểu dùng proxy:
+
+| `--proxy-mode` | Ý nghĩa |
+|---|---|
+| `off` (mặc định) | đi trực tiếp, không proxy |
+| `static` | chỉ dùng mấy proxy khai báo tay (`--proxy`) |
+| `auto` | tải danh sách từ `--proxy-list` (URL / file local), lọc con sống, xoay vòng, tự tải lại định kỳ |
+
+Bật nhanh:
+
+```bash
+# 1) list proxy online, tự tải + kiểm tra sống + tự làm mới mỗi 10 phút
+.venv/bin/python run.py serve --proxy-list https://raw.githubusercontent.com/.../proxy.txt
+
+# 2) hoặc vài proxy cố định
+.venv/bin/python run.py serve --proxy 1.2.3.4:8080 --proxy socks5://user:pass@5.6.7.8:1080
+
+# 3) vừa list vừa cố định (list sống thì dùng list, chết thì quay về con tay)
+.venv/bin/python run.py serve --proxy-list ./proxies.txt --proxy 1.2.3.4:8080
+
+# kiểm tra trước xem list có bao nhiêu con sống
+.venv/bin/python run.py proxy list https://raw.githubusercontent.com/.../proxy.txt
+```
+
+**Nguồn list nhận được:**
+
+- file `.txt` mỗi dòng một proxy: `1.2.3.4:8080`, `user:pass@1.2.3.4:8080`,
+  `1.2.3.4:8080:user:pass`, `socks5://user:pass@1.2.3.4:1080`, `http://1.2.3.4:8080`
+- API JSON (mảng hoặc object chứa mảng): tự nhận các field `ip/host/address`,
+  `port`, `username/user`, `password/pass`, `type/protocol`, `proxy/url`
+- trang HTML (mấy site list proxy) — tự bóc tag
+- scheme thiếu thì lấy `--proxy-scheme` (mặc định `http`)
+
+**Cách chọn proxy:**
+
+| `--proxy-strategy` | Ý nghĩa |
+|---|---|
+| `sticky` (mặc định) | mỗi phiên (băm `dn_session`) bám một proxy — hội thoại không nhảy IP liên tục |
+| `round-robin` | xoay lần lượt từng request |
+| `random` | chọn ngẫu nhiên trong số con sống |
+
+Proxy chết giữa phiên thì request đó tự nhảy sang con khác (`--proxy-tries`, mặc định 3 lần),
+con lỗi bị đánh dấu và tạm nghỉ 120 giây (sửa trong config: `proxy_cooldown`,
+`proxy_max_fail`). Hết sạch proxy sống thì
+mặc định đi trực tiếp (`--no-proxy-fallback` để tắt), nên server không chết vì list hỏng.
+
+Kiểm tra sống bằng `--proxy-test-url` (mặc định `https://api.ipify.org?format=json`),
+chạy song song `--proxy-concurrency` con một lúc, và có hạn giờ
+`--proxy-validate-timeout` — con nào xong trước dùng trước, không phải chờ cả list.
+
+Lệnh quản lý (lưu vào `~/.config/dnagent/config.json`):
+
+```bash
+.venv/bin/python run.py proxy status                  # xem mode + bao nhiêu con sống/chết
+.venv/bin/python run.py proxy test                    # tải list + kiểm tra lại từ đầu
+.venv/bin/python run.py proxy add 1.2.3.4:8080        # thêm proxy cố định
+.venv/bin/python run.py proxy list ./proxies.txt      # đặt nguồn list, chuyển mode=auto
+.venv/bin/python run.py proxy mode auto|static|off    # đổi chế độ
+.venv/bin/python run.py proxy remove all              # xoá hết
+```
+
+Proxy SOCKS4/5 cần thêm thư viện:
+
+```bash
+.venv/bin/pip install aiohttp-socks
+```
+
+HTTP/HTTPS proxy thì không cần gì thêm. Máy chưa cài `aiohttp-socks` thì proxy socks
+trong list bị bỏ qua (server vẫn chạy), `proxy status` ghi rõ `bỏ N socks` và
+`/health` trả `proxy.socks_support: false`.
+
+Lưu ý thật: proxy free trong list công khai chết rất nhanh và nhiều con bị dn-agent chặn
+luôn, nên để `--proxy-refresh 600` (mặc định) cho nó tự làm mới, và nên trộn list free
+với 1–2 proxy trả tiền (`--proxy`) làm chỗ dựa.
+
 ### API key = cookie `dn_session` (không lưu)
 
 Mặc định (`--key-mode passthrough`): **API key client gửi lên chính là cookie**.
@@ -288,6 +366,19 @@ Có thể đặt trong `.env` cạnh project (xem `.env.example`).
 | `NGROK_AUTHTOKEN` | — | Authtoken ngrok |
 | `DN_STATELESS` | `0` | `1` = không nối hội thoại, nhồi lịch sử vào prompt |
 | `DN_TIMEOUT` | `300` | Giây chờ tối đa giữa các gói tin |
+| `DN_PROXY_MODE` | `off` | `off` / `static` / `auto` |
+| `DN_PROXY` | trống | Danh sách proxy cố định, cách nhau dấu phẩy |
+| `DN_PROXY_LIST` | trống | Nguồn list (URL hoặc file), cách nhau dấu phẩy |
+| `DN_PROXY_STRATEGY` | `sticky` | `sticky` / `round-robin` / `random` |
+| `DN_PROXY_SCHEME` | `http` | Scheme cho dòng list không ghi scheme |
+| `DN_PROXY_VALIDATE` | `1` | `0` = không kiểm tra sống (nhanh hơn, nhiều con chết) |
+| `DN_PROXY_TEST_URL` | `https://api.ipify.org?format=json` | URL kiểm tra proxy |
+| `DN_PROXY_TIMEOUT` | `8` | Giây timeout mỗi lần kiểm tra / kết nối proxy |
+| `DN_PROXY_CONCURRENCY` | `40` | Số proxy kiểm tra song song |
+| `DN_PROXY_VALIDATE_TIMEOUT` | `60` | Giây tối đa cho một đợt kiểm tra (con nào xong dùng trước) |
+| `DN_PROXY_REFRESH` | `600` | Giây giữa hai lần tự tải lại list, `0` = tắt |
+| `DN_PROXY_TRIES` | `3` | Số proxy thử cho một request trước khi bỏ |
+| `DN_PROXY_FALLBACK` | `1` | `0` = hết proxy sống thì báo lỗi thay vì đi trực tiếp |
 
 Lệnh hữu ích:
 
@@ -296,6 +387,7 @@ Lệnh hữu ích:
 .venv/bin/python run.py chat            # chat thử trong terminal
 .venv/bin/python run.py chat -m dn-agent-max -s "Trả lời ngắn gọn"
 .venv/bin/python run.py check-api --api-key <dn_session>   # kiểm tra đúng luồng server
+.venv/bin/python run.py proxy test                        # tải list proxy + kiểm tra sống
 ```
 
 ---

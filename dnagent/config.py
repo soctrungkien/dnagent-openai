@@ -15,6 +15,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 BIN_DIR = APP_DIR / "bin"
 
 DEFAULT_BASE_URL = "https://dn-agent.vercel.app"
+DEFAULT_PROXY_TEST_URL = "https://api.ipify.org?format=json"
 DEFAULT_MODEL = "dn-agent-pro-medium"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -148,6 +149,25 @@ class Settings:
     log_requests: bool = True
     extra_headers: dict[str, str] = field(default_factory=dict)
 
+    # ---------- proxy ----------
+    # off: đi trực tiếp · static: chỉ dùng proxy khai báo tay
+    # auto: tải danh sách từ proxy_lists rồi lọc con sống
+    proxy_mode: str = "off"
+    proxies: list[str] = field(default_factory=list)
+    proxy_lists: list[str] = field(default_factory=list)
+    proxy_scheme: str = "http"  # scheme mặc định cho dòng không ghi scheme
+    proxy_strategy: str = "sticky"  # sticky | round-robin | random
+    proxy_validate: bool = True
+    proxy_test_url: str = DEFAULT_PROXY_TEST_URL
+    proxy_timeout: float = 8.0
+    proxy_concurrency: int = 40
+    proxy_validate_timeout: float = 60.0  # giây, kiểm tra xong con nào dùng con đó
+    proxy_refresh: float = 600.0  # giây, 0 = không tự làm mới
+    proxy_tries: int = 3  # số proxy thử cho một request
+    proxy_max_fail: int = 3
+    proxy_cooldown: float = 120.0
+    proxy_fallback_direct: bool = True  # hết proxy sống thì đi trực tiếp
+
     # ---------- tiện ích ----------
     @property
     def chat_url(self) -> str:
@@ -214,6 +234,15 @@ class Settings:
             "tunnel": os.environ.get("DN_TUNNEL"),
             "ngrok_authtoken": os.environ.get("NGROK_AUTHTOKEN"),
             "timeout": _to_float(os.environ.get("DN_TIMEOUT")),
+            "proxy_mode": os.environ.get("DN_PROXY_MODE"),
+            "proxy_scheme": os.environ.get("DN_PROXY_SCHEME"),
+            "proxy_strategy": os.environ.get("DN_PROXY_STRATEGY"),
+            "proxy_test_url": os.environ.get("DN_PROXY_TEST_URL"),
+            "proxy_timeout": _to_float(os.environ.get("DN_PROXY_TIMEOUT")),
+            "proxy_concurrency": _to_int(os.environ.get("DN_PROXY_CONCURRENCY")),
+            "proxy_validate_timeout": _to_float(os.environ.get("DN_PROXY_VALIDATE_TIMEOUT")),
+            "proxy_refresh": _to_float(os.environ.get("DN_PROXY_REFRESH")),
+            "proxy_tries": _to_int(os.environ.get("DN_PROXY_TRIES")),
         }
         for key, value in env_map.items():
             if value not in (None, ""):
@@ -221,6 +250,15 @@ class Settings:
 
         if (raw_state := os.environ.get("DN_STATELESS")) is not None:
             data["stateless"] = raw_state.strip().lower() in ("1", "true", "yes", "on")
+
+        if (raw_proxies := os.environ.get("DN_PROXY")) is not None:
+            data["proxies"] = _split_list(raw_proxies)
+        if (raw_lists := os.environ.get("DN_PROXY_LIST") or os.environ.get("DN_PROXY_LISTS")) is not None:
+            data["proxy_lists"] = _split_list(raw_lists)
+        if (raw_validate := os.environ.get("DN_PROXY_VALIDATE")) is not None:
+            data["proxy_validate"] = raw_validate.strip().lower() in ("1", "true", "yes", "on")
+        if (raw_fallback := os.environ.get("DN_PROXY_FALLBACK")) is not None:
+            data["proxy_fallback_direct"] = raw_fallback.strip().lower() in ("1", "true", "yes", "on")
 
         valid = {f for f in cls.__dataclass_fields__}
         settings = cls(**{k: v for k, v in data.items() if k in valid})
@@ -242,6 +280,28 @@ class Settings:
 
         settings.user_agent = (settings.user_agent or DEFAULT_USER_AGENT).strip()
         settings.base_url = settings.base_url.rstrip("/")
+        settings.proxies = _split_list(settings.proxies)
+        settings.proxy_lists = _split_list(settings.proxy_lists)
+        settings.proxy_scheme = _proxy_scheme(settings.proxy_scheme)
+
+        # Chưa khai báo mode: suy ra từ dữ liệu đang có (config tay chỉ thêm proxy cũng chạy).
+        pmode = str(data.get("proxy_mode") or "").strip().lower()
+        if not pmode:
+            pmode = "auto" if settings.proxy_lists else ("static" if settings.proxies else "off")
+        settings.proxy_mode = pmode if pmode in ("off", "static", "auto") else "off"
+        if settings.proxy_mode == "auto" and not settings.proxy_lists:
+            settings.proxy_mode = "static" if settings.proxies else "off"
+        if settings.proxy_mode == "static" and not settings.proxies:
+            settings.proxy_mode = "auto" if settings.proxy_lists else "off"
+
+        strategy = str(settings.proxy_strategy or "sticky").strip().lower()
+        settings.proxy_strategy = strategy if strategy in ("sticky", "round-robin", "random") else "sticky"
+        settings.proxy_tries = max(1, min(10, int(settings.proxy_tries or 3)))
+        settings.proxy_concurrency = max(1, min(500, int(settings.proxy_concurrency or 40)))
+        settings.proxy_validate_timeout = max(5.0, float(settings.proxy_validate_timeout or 60.0))
+        settings.proxy_timeout = max(1.0, float(settings.proxy_timeout or 8.0))
+        settings.proxy_refresh = max(0.0, float(settings.proxy_refresh if settings.proxy_refresh is not None else 600.0))
+        settings.proxy_test_url = (settings.proxy_test_url or DEFAULT_PROXY_TEST_URL).strip()
         return settings
 
     def save(self) -> None:
@@ -253,6 +313,31 @@ class Settings:
             os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)  # 0600: cookie là bí mật
         except OSError:
             pass
+
+
+def _split_list(value: Any) -> list[str]:
+    """Nhận list sẵn hoặc chuỗi 'a,b\\nc' -> list sạch."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        items: list[Any] = re.split(r"[,\s]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        items = list(value)
+    else:
+        return []
+    out: list[str] = []
+    for item in items:
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _proxy_scheme(value: str | None) -> str:
+    scheme = str(value or "http").strip().lower().rstrip(":")
+    aliases = {"socks": "socks5", "socks5h": "socks5", "socks4a": "socks4"}
+    scheme = aliases.get(scheme, scheme)
+    return scheme if scheme in ("http", "https", "socks4", "socks5") else "http"
 
 
 def _to_int(value: str | None) -> int | None:
